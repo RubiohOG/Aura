@@ -1250,6 +1250,21 @@ mod tests {
     }
 
     #[test]
+    fn moving_repeated_song_preserves_the_playing_occurrence() {
+        let mut q = queue(&["a", "b", "a", "c"], 2, Repeat::Off);
+        assert!(q.move_track(0, 4));
+        assert_eq!(ids(&q), ["b", "a", "c", "a"]);
+        assert_eq!(q.index, Some(1));
+        assert!(q.move_track(3, 2));
+        assert_eq!(q.index, Some(1));
+        assert!(q.advance());
+        assert_eq!(q.index, Some(2));
+        assert_eq!(q.current().unwrap().id, "a");
+        assert!(q.advance());
+        assert_eq!(q.current().unwrap().id, "c");
+    }
+
+    #[test]
     fn songs_to_come_move_between_others() {
         let mut q = queue(&["a", "b", "c", "d", "e"], 1, Repeat::Off);
         // Down: the gap above "e", counted before the move.

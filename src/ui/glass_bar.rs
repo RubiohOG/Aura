@@ -73,9 +73,9 @@ impl Highlights {
     }
 }
 
-fn reflection(app: &App, ui: &Ui, rect: Rect, radius: f32) -> Arc<egui::Mesh> {
-    let art = app.cover_colours();
-    let target = colors(art);
+pub(super) fn reflection_colors(app: &App, ui: &Ui) -> [Color32; 2] {
+    let art = app.cover_colours().filter(|_| !app.art_uncovered);
+    let target = colors(art).map(|c| theme::lerp_color(Color32::from_rgb(39, 43, 53), c, app.cover_tint));
     let id = ui.scope_id().with("bar-reflection");
     ui.ctx().data_mut(|d| {
         let item = d.get_temp_mut_or_insert_with(id, || Reflection {
@@ -94,9 +94,14 @@ fn reflection(app: &App, ui: &Ui, rect: Rect, radius: f32) -> Arc<egui::Mesh> {
         } else {
             std::array::from_fn(|i| theme::lerp_color(item.from[i], item.to[i], app.art_blend))
         };
-        let colors = item.current;
-        d.get_temp_mut_or_default::<Highlights>(id).mesh(rect, radius, colors)
+        item.current
     })
+}
+
+fn reflection(app: &App, ui: &Ui, rect: Rect, radius: f32) -> Arc<egui::Mesh> {
+    let colors = reflection_colors(app,ui);
+    let id = ui.scope_id().with("bar-mesh");
+    ui.ctx().data_mut(|d| d.get_temp_mut_or_default::<Highlights>(id).mesh(rect, radius, colors))
 }
 
 /// Cache only a settled page. When the backdrop moves (including while the
@@ -130,7 +135,7 @@ pub(super) fn backdrop(app: &App, ui: &Ui, now: f64) -> Option<Id> {
         app.page_scrolled.to_bits(),
         app.current_id(),
         app.art_changed.to_bits(),
-        app.queue_open,
+        (app.queue_open, app.side_panel(), app.panels.floating),
         ui.ctx().pixels_per_point().to_bits(),
         now.floor() as u64,
     )))

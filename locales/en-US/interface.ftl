@@ -130,3 +130,21 @@ ui-oldest-first = Oldest first
 ui-recent = Recent
 
 ui-preview-album-cover = Preview album cover
+
+rubioh-brand = YT Music
+rubioh-byline = by Rubioh
+rubioh-close = Close panel
+rubioh-discover = Discover
+rubioh-recent = Recently Played
+rubioh-releases = New Releases
+rubioh-local = On This Mac
+rubioh-more = More music
+rubioh-recommended = Recommended
+rubioh-offline = Not downloaded
+rubioh-title = YT Music by Rubioh
+rubioh-glass = Adaptive glass
+rubioh-glass-desc = Blur the page behind the floating player in dark mode. Experimental. Turn off to use a tint only.
+rubioh-tint = Cover color
+rubioh-tint-desc = Adjust how much the current cover colors the side panels and player.
+rubioh-more-color = Increase cover color
+rubioh-less-color = Decrease cover color

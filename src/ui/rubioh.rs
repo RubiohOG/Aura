@@ -1,0 +1,402 @@
+//! Mac window layout. Only the docked preference survives a resize or a relaunch.
+use super::{Action, App, glass_bar, widgets};
+use crate::lyrics::Sync;
+use crate::theme::{self, icon};
+use egui::{Color32, Rect, Sense, Ui, pos2, vec2};
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Panel {
+    #[default]
+    Auto,
+    Closed,
+    Queue,
+    Lyrics,
+}
+
+impl Panel {
+    pub fn from_key(key: Option<&str>) -> Self {
+        match key {
+            Some("closed") => Self::Closed,
+            Some("queue") => Self::Queue,
+            Some("lyrics") => Self::Lyrics,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Closed => "closed",
+            Self::Queue => "queue",
+            Self::Lyrics => "lyrics",
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Panels {
+    pub enabled: bool,
+    pub dock: Panel,
+    pub floating: bool,
+    pub rail: bool,
+    overlay: Panel,
+    expand: bool,
+    width: f32,
+}
+
+impl Panels {
+    pub fn new(saved: Option<&str>) -> Self {
+        Self {
+            dock: Panel::from_key(saved),
+            ..Self::default()
+        }
+    }
+
+    pub fn fit(&mut self, width: f32, enabled: bool) {
+        self.enabled = enabled;
+        if self.width != width {
+            self.expand = false;
+            self.width = width;
+        }
+        self.rail = enabled && width < 1100.0 && !self.expand;
+        // An explicitly expanded sidebar can coexist with the overlay.
+        let float = enabled && (width < 880.0 || (width < 1016.0 && self.expand));
+        if self.floating != float || !enabled {
+            self.overlay = Panel::Closed;
+        }
+        self.floating = float;
+    }
+
+    pub fn expand_rail(&mut self) {
+        self.expand = true;
+        self.rail = false;
+    }
+
+    fn shown(&self, has_song: bool) -> Panel {
+        let choice = if self.floating { self.overlay } else { self.dock };
+        match choice {
+            Panel::Auto if has_song => Panel::Queue,
+            Panel::Auto => Panel::Closed,
+            Panel::Lyrics if !has_song => Panel::Closed,
+            other => other,
+        }
+    }
+
+    pub fn set(&mut self, panel: Panel) {
+        if self.floating {
+            self.overlay = panel;
+        } else {
+            self.dock = panel;
+        }
+    }
+}
+
+impl App {
+    pub(super) fn side_panel(&self) -> Panel {
+        self.panels.shown(self.current().is_some())
+    }
+
+    pub(super) fn drawer_open(&self) -> bool {
+        if self.panels.enabled {
+            self.side_panel() != Panel::Closed
+        } else {
+            self.queue_open
+        }
+    }
+}
+
+pub(super) const BASE: Color32 = Color32::from_rgb(11, 13, 19);
+
+/// Reflect only the current track. Neither sidebar samples the scrolling page.
+pub(super) fn surface(app: &App, ui: &Ui, rect: Rect, right: bool) {
+    if !rect.is_positive() {
+        return;
+    }
+    let colors = glass_bar::reflection_colors(app, ui);
+    let tone = colors[usize::from(right)];
+    let base = theme::lerp_color(BASE, Color32::from_rgb(31, 33, 44), if right { 0.64 } else { 0.28 });
+    let radius = if right { 21.0 } else { 18.0 };
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius, theme::lerp_color(base, tone, if right { 0.13 } else { 0.065 }));
+    // A soft glow attached to the cover, shaded down to the edge of the material.
+    type Glow = (Rect, Color32, std::sync::Arc<egui::Mesh>);
+    let key = egui::Id::unique(("rubioh-glow", right));
+    if rect.width() > radius * 2.0 {
+        if let Some((_, _, mesh)) = ui.data(|d| d.get_temp::<Glow>(key)).filter(|(r, t, _)| *r == rect && *t == tone) {
+            painter.add(egui::Shape::Mesh(mesh));
+        } else {
+            let center = rect.min + rect.size() * vec2(if right { 0.69 } else { 0.23 }, if right { 0.31 } else { 0.71 });
+            let mut mesh = egui::Mesh::default();
+            let w = (rect.width() - 2.0 * radius).max(0.0);
+
+            for j in 0..=10 {
+                let y = egui::lerp(rect.top() + 5.0..=rect.bottom() - 5.0, j as f32 / 10.0);
+                for i in 0..=6 {
+                    let x = rect.left() + radius + w * i as f32 / 6.0;
+                    let d = (pos2(x, y) - center) / rect.size();
+                    let fade = (1.0 - 4.0 * d.y * d.y).max(0.0) * (1.0 - 1.6 * d.x * d.x).max(0.0);
+                    let edge = (i.min(6 - i) as f32 * 0.7).min(1.0) * (j.min(10 - j) as f32).min(1.0);
+                    mesh.colored_vertex(pos2(x, y), theme::with_alpha(tone, 0.17 * fade * edge));
+                    if i > 0 && j > 0 {
+                        let k = mesh.vertices.len() as u32 - 1;
+                        mesh.add_triangle(k - 8, k - 1, k);
+                        mesh.add_triangle(k - 8, k, k - 7);
+                    }
+                }
+            }
+            let mesh = std::sync::Arc::new(mesh);
+            ui.data_mut(|d| d.insert_temp(key, (rect, tone, mesh.clone())));
+            painter.add(egui::Shape::Mesh(mesh));
+        }
+    }
+    painter.rect_stroke(
+        rect,
+        radius,
+        egui::Stroke::new(1.0, theme::glass(if right { 0.13 } else { 0.075 })),
+        egui::StrokeKind::Inside,
+    );
+}
+
+pub(super) fn mark(ui: &Ui, r: Rect) {
+    ui.painter().rect_filled(r, 9.0, Color32::from_rgb(220, 37, 54));
+    ui.painter()
+        .rect_stroke(r, 9.0, (1.0, theme::glass(0.22)), egui::StrokeKind::Inside);
+    widgets::icon_at(ui, r.center(), icon::MUSIC, 19.0, Color32::WHITE);
+}
+
+pub(super) fn title(ui: &mut Ui) -> Rect {
+    let (r, _) = ui.allocate_exact_size(vec2(120.0, 36.0), Sense::hover());
+    widgets::text_at(ui, r.min, crate::tr!("rubioh-brand"), theme::bold(18.0), theme::text(), r.width());
+    widgets::text_at(
+        ui,
+        r.min + vec2(0.0, 21.0),
+        crate::tr!("rubioh-byline"),
+        theme::regular(12.0),
+        theme::text_dim(),
+        r.width(),
+    );
+    r
+}
+
+/// Render the current item once above either list. In a short window switch to
+/// a horizontal header to leave room for the list and its existing actions.
+pub(super) fn track_header(app: &mut App, ui: &mut Ui) {
+    let Some(t) = app.current() else { return };
+    let w = ui.available_width();
+    let h = ui.available_height();
+    let compact = h < 535.0 || w < 235.0 || app.queue.sel.on;
+    if !compact {
+        let (r, _) = ui.allocate_exact_size(vec2(w, 27.0), Sense::hover());
+        widgets::text_at(ui, r.min, crate::tr!("ui-now-playing"), theme::bold(20.0), theme::text(), w - 32.0);
+        widgets::icon_at(ui, r.right_center() - vec2(12.0, 0.0), icon::MUSIC, 18.0, app.accent_color());
+        ui.add_space(6.0);
+    }
+    let side = if compact { 48.0 } else { (h * 0.405).min(w).min(315.0) };
+    let (row, _) = ui.allocate_exact_size(vec2(w, if compact { 54.0 } else { side + 65.0 }), Sense::hover());
+    let img = Rect::from_min_size(
+        row.min + if compact { vec2(0.0, 3.0) } else { vec2((w - side) * 0.5, 0.0) },
+        egui::Vec2::splat(side),
+    );
+    let radius = if compact { 9.0 } else { 14.0 };
+    ui.painter().rect_filled(img, radius, theme::glass(0.045));
+    widgets::paint_song_cover(ui, img, t, radius);
+    ui.painter()
+        .rect_stroke(img, radius, (1.0, theme::glass(0.09)), egui::StrokeKind::Inside);
+    let origin = if compact {
+        row.min + vec2(59.0, 7.0)
+    } else {
+        row.min + vec2(0.0, side + 11.0)
+    };
+    let width = (row.right() - origin.x - 37.0).max(0.0);
+    widgets::text_at(
+        ui,
+        origin,
+        &t.title,
+        theme::bold(if compact { 15.0 } else { 19.0 }),
+        theme::text(),
+        width,
+    );
+    widgets::text_at(
+        ui,
+        origin + vec2(0.0, if compact { 21.0 } else { 26.0 }),
+        &t.artist_line(),
+        theme::regular(13.0),
+        theme::text_dim(),
+        width,
+    );
+    let like = Rect::from_center_size(pos2(row.right() - 16.0, origin.y + 20.0), vec2(32.0, 32.0));
+    let mut open = false;
+    let liked = app.liked.contains(&t.id);
+    let id = ui.scope_id();
+    let hit = widgets::named(ui.interact(img, id.with("album"), Sense::click()), crate::tr!("ui-now-playing"))
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if hit.clicked() {
+        open = true;
+    }
+    widgets::focus_ring(ui, &hit, img, radius);
+    let name = if liked {
+        crate::tr!("ui-unlike")
+    } else {
+        crate::tr!("ui-like-song")
+    };
+    let heart = widgets::named(ui.interact(like, id.with("heart"), Sense::click()), name)
+        .on_hover_text(name)
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    widgets::heart(
+        ui,
+        like.center(),
+        19.0,
+        if liked { 1.0 } else { 0.0 },
+        theme::text(),
+        app.accent_color(),
+    );
+    widgets::focus_ring(ui, &heart, like, 12.0);
+    if heart.clicked() {
+        app.actions.push(Action::Like(t.clone(), !liked));
+    }
+    if open {
+        app.actions.push(Action::OpenNowPlaying(true));
+    }
+    ui.separator();
+}
+
+fn current_line(lines: &[crate::lyrics::Line], time: f64) -> Option<usize> {
+    let end = lines.partition_point(|line| f64::from(line.start) <= time * 1000.0);
+    end.checked_sub(1)
+}
+
+pub(super) fn lyrics(app: &mut App, ui: &mut Ui) {
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(crate::tr!("settings-lyrics")).font(theme::bold(18.0)));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if widgets::icon_button(ui, icon::X, 15.0, crate::tr!("rubioh-close"), false).clicked() {
+                app.panels.set(Panel::Closed);
+            }
+            if widgets::icon_button(ui, icon::LIST_MUSIC, 16.0, crate::tr!("ui-queue"), false).clicked() {
+                app.panels.set(Panel::Queue);
+            }
+        });
+    });
+    let Some((id, _)) = app.lyrics.as_ref().filter(|(id, _)| Some(id.as_str()) == app.current_id()) else {
+        ui.label(crate::tr!("player-loading-lyrics"));
+        return;
+    };
+    let chosen = app.lyric_choice().filter(|l| {
+        !l.lines.is_empty() && (!app.lyric_prefs.style(app.look()).hide_instrumental_only || !l.lines.iter().all(|x| x.instrumental))
+    });
+    let Some(song) = chosen else {
+        ui.label(crate::tr!("player-no-lyrics"));
+        if widgets::pill(ui, crate::tr!("player-search-lyrics"), Some(icon::SEARCH), false).clicked() {
+            app.open_manual_lyrics_dialog();
+        }
+        return;
+    };
+    let synced = song.sync != Sync::None;
+    let offset = app.lyric_prefs.offset(id, song.provider, song.sync == Sync::Word) + app.audio.status.lyric_latency().as_secs_f64();
+    let time = app.audio.status.position_smooth().as_secs_f64() - offset;
+    let current = if synced { current_line(&song.lines, time) } else { None };
+    let height = ui.available_height();
+    let mut seek = None;
+    let line_height = 54.0;
+    let margin = if synced {
+        (height * 0.42 - line_height / 2.0).max(0.0)
+    } else {
+        0.0
+    };
+    let mut area = egui::ScrollArea::vertical()
+        .id_salt(("side-lyrics", id, song.provider.key()))
+        .auto_shrink(false)
+        .min_scrolled_height(0.0);
+    // Let the user scroll between verses. Follow playback on the next line.
+    let key = ui.scope_id().with("last-verse");
+    let verse = (egui::Id::unique((id, song.provider.key())), current);
+    if ui.data(|d| d.get_temp::<(egui::Id, Option<usize>)>(key)) != Some(verse) {
+        ui.data_mut(|d| d.insert_temp(key, verse));
+        if synced {
+            area = area.vertical_scroll_offset(line_height * current.unwrap_or(0) as f32);
+        }
+    }
+    area.show_viewport(ui, |ui, viewport| {
+        let width = ui.available_width();
+        ui.set_min_height(line_height * song.lines.len() as f32 + 2.0 * margin);
+        let start = ((viewport.top() - margin) / line_height).max(0.0) as usize;
+        let end = (((viewport.bottom() - margin) / line_height).ceil() as usize).min(song.lines.len());
+        let at = ui.min_rect().min;
+        for i in start..end {
+            let line = &song.lines[i];
+            let selected = Some(i) == current;
+            let rect = Rect::from_min_size(at + vec2(0.0, margin + line_height * i as f32), vec2(width, line_height));
+            let hit = ui.interact(rect, ui.scope_id().with(i), if synced { Sense::click() } else { Sense::hover() });
+            let color = if selected || hit.hovered() {
+                theme::text()
+            } else {
+                theme::text_dim()
+            };
+            let text = if line.instrumental { "♪  ♪  ♪" } else { line.text.as_str() };
+            let font = if selected { theme::bold(18.0) } else { theme::semibold(15.5) };
+            let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, color, width - 8.0);
+            job.wrap.max_rows = 2;
+            let g = ui.fonts_mut(|f| f.layout_job(job));
+            let truncated = g.elided;
+            ui.painter()
+                .galley(pos2(rect.left() + 4.0, rect.center().y - g.size().y * 0.5), g, color);
+            let hit = if truncated { hit.on_hover_text(text) } else { hit };
+            if synced {
+                let hit = widgets::named(hit, text).on_hover_cursor(egui::CursorIcon::PointingHand);
+                widgets::focus_ring(ui, &hit, rect, 9.0);
+                if hit.clicked() {
+                    seek = Some((line.start as f64 / 1000.0 + offset).max(0.0) as f32);
+                }
+            }
+        }
+    });
+    if let Some(s) = seek {
+        app.actions.push(Action::Seek(s));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn overlay_does_not_change_dock() {
+        let mut p = Panels::new(None);
+        p.fit(1200.0, true);
+        assert_eq!(p.shown(false), Panel::Closed);
+        assert_eq!(p.shown(true), Panel::Queue);
+        p.set(Panel::Lyrics);
+        p.fit(900.0, true);
+        assert!(p.rail && !p.floating);
+        p.fit(760.0, true);
+        assert!(p.floating && p.rail);
+        assert_eq!(p.shown(true), Panel::Closed);
+        p.set(Panel::Queue);
+        p.fit(1200.0, true);
+        assert!(!p.rail && !p.floating);
+        assert_eq!(p.shown(true), Panel::Lyrics);
+        p.fit(760.0, true);
+        assert_eq!(p.shown(true), Panel::Closed);
+    }
+    #[test]
+    fn current_verse_tracks_seeking_in_both_directions() {
+        let lines = [1000, 2500, 4800].map(|start| crate::lyrics::Line {
+            start,
+            ..Default::default()
+        });
+        assert_eq!(current_line(&lines, 0.8), None);
+        assert_eq!(current_line(&lines, 1.0), Some(0));
+        assert_eq!(current_line(&lines, 2.50), Some(1));
+        assert_eq!(current_line(&lines, 5.0), Some(2));
+        assert_eq!(current_line(&lines, 2.49), Some(0));
+        assert_eq!(current_line(&[], 100.0), None);
+    }
+    #[test]
+    fn closed_stays_closed() {
+        let mut p = Panels::new(Some("closed"));
+        p.fit(760.0, true);
+        p.set(Panel::Lyrics);
+        p.fit(1240.0, true);
+        assert_eq!(p.shown(true), Panel::Closed);
+        assert_eq!(Panel::from_key(Some(p.dock.key())), Panel::Closed);
+    }
+}

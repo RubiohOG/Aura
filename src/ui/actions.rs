@@ -867,6 +867,8 @@ impl App {
                 } else {
                     self.settings_query.clear();
                 }
+            } else if self.panels.enabled && self.panels.floating && self.drawer_open() && !self.np_open && !self.queue.sel.on {
+                self.panels.set(super::rubioh::Panel::Closed);
             } else if self.queue.sel.on && self.queue_shown() {
                 // Picking in the queue: its Esc, not the panel behind the picks.
                 self.queue.sel.clear();
@@ -917,6 +919,11 @@ impl App {
         if self.current().is_none() {
             return;
         }
+        if self.panels.enabled && !self.np_open {
+            use super::rubioh::Panel;
+            self.panels.set(if self.side_panel()==Panel::Lyrics {Panel::Queue} else {Panel::Lyrics});
+            return;
+        }
         // Not on for a song without lyrics: now playing shows its artwork instead.
         if self.np_open && self.np_tab == NpTab::Lyrics && !self.no_lyrics() {
             self.np_tab = NpTab::Art;
@@ -927,7 +934,7 @@ impl App {
 
     /// Open or close now playing, carrying the queue drawer's open state into Up next (#1075).
     pub(super) fn set_np_open(&mut self, open: bool) {
-        if open && !self.np_open {
+        if open && !self.np_open && !self.panels.enabled {
             self.np_tab = np_tab_on_open(self.np_tab, self.queue_open);
         }
         self.np_open = open;
@@ -936,7 +943,7 @@ impl App {
     /// Now playing open or shut (N), on the panel it was on. Full screen goes with it.
     pub(super) fn toggle_now_playing(&mut self) {
         let (open, tab) = now_playing_toggled(self.np_open, self.np_tab, self.current().is_some());
-        self.np_tab = if open && !self.np_open { np_tab_on_open(tab, self.queue_open) } else { tab };
+        self.np_tab = if open && !self.np_open && !self.panels.enabled { np_tab_on_open(tab, self.queue_open) } else { tab };
         self.np_open = open;
     }
 
@@ -954,11 +961,20 @@ impl App {
 
     /// In now playing the queue is its Up next panel; elsewhere, the side panel.
     pub(super) fn queue_shown(&self) -> bool {
-        if self.np_open { self.np_tab == NpTab::UpNext } else { self.queue_open }
+        if self.np_open { self.np_tab == NpTab::UpNext } else if self.panels.enabled {self.side_panel()==super::rubioh::Panel::Queue} else { self.queue_open }
     }
 
     pub(super) fn toggle_queue(&mut self) {
-        (self.np_tab, self.queue_open) = queue_toggled(self.np_open, self.np_tab, self.queue_open);
+        if self.panels.enabled {
+            use super::rubioh::Panel;
+            if self.np_open {
+                self.np_tab = queue_toggled(true,self.np_tab,false).0;
+            } else {
+                self.panels.set(if self.queue_shown(){ Panel::Closed }else{ Panel::Queue });
+            }
+        } else {
+            (self.np_tab, self.queue_open) = queue_toggled(self.np_open, self.np_tab, self.queue_open);
+        }
     }
 
     pub(super) fn nudge_volume(&self, up: bool) {

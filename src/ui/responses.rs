@@ -404,6 +404,7 @@ impl App {
                 }
             }
             Resp::Library(mut l) => {
+                self.discover.invalidate();
                 // A half that didn't load keeps what was shown (or last launch's sidebar),
                 // rather than emptying it.
                 if l.playlists_failed {
@@ -435,6 +436,14 @@ impl App {
                 }
                 self.loading = false;
             }
+            Resp::DiscoverHistory(ticket, tracks) => {
+                if self.discover.history(ticket, tracks) && self.listening_on && !self.hide_explicit
+                    && let Some(account) = self.backend.history_account()
+                {
+                    self.listening.recent(ticket, account);
+                }
+            }
+            Resp::DiscoverReleases(ticket, releases) => self.discover.releases(ticket, releases),
             Resp::History(h) => {
                 self.history = Some(h);
                 self.loading = false;
@@ -1065,6 +1074,7 @@ impl App {
         if chips.is_empty() {
             chips = self.home.as_ref().map(|h| h.chips.clone()).unwrap_or_default();
         }
+        self.discover.invalidate();
         self.home = Some(HomeState {
             chips,
             shelves: page.shelves,
@@ -1080,7 +1090,7 @@ impl App {
         }
         // Kept for the next launch, unless a mood filters it.
         if let Some(h) = self.home.as_ref().filter(|h| !self.home_mood && !h.shelves.is_empty() && !h.chips.iter().any(|c| c.selected)) {
-            let cache = super::HomeCache { logged_in: self.logged_in, hl: self.locale.hl.to_owned(), gl: self.locale.gl.to_owned(), videos: self.home_videos, chips: h.chips.clone(), shelves: h.shelves.clone() };
+            let cache = super::HomeCache { account: self.backend.history_account(), logged_in: self.logged_in, hl: self.locale.hl.to_owned(), gl: self.locale.gl.to_owned(), videos: self.home_videos, chips: h.chips.clone(), shelves: h.shelves.clone() };
             super::HomeCache::store(self.backend.data_dir(), Some(cache));
         }
     }
@@ -1337,6 +1347,7 @@ impl App {
         self.sidebar_cache = None;
         self.library = None;
         self.history = None;
+        self.discover = self.discover.next();
         self.uploads = None;
         self.scoped.clear();
         // Whether it's subscribed is this account's (or channel's) to say.

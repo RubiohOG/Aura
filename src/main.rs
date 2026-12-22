@@ -665,7 +665,8 @@ pub fn data_dir() -> std::path::PathBuf {
     if let Some(dir) = update::portable_dir() {
         return dir.join("data");
     }
-    directories::ProjectDirs::from("", "", "ytm-rs").expect("no home directory").data_dir().to_path_buf()
+    let profile = if preset::rubioh::enabled() { "yt-music-by-rubioh" } else { "ytm-rs" };
+    directories::ProjectDirs::from("", "", profile).expect("no home directory").data_dir().to_path_buf()
 }
 
 #[cfg(test)]

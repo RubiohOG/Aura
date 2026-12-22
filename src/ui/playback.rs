@@ -148,7 +148,7 @@ impl App {
     }
 
     /// The lyrics shown for the current song: the song's pick, then the listener's order.
-    fn lyric_choice(&self) -> Option<&Lyrics> {
+    pub(super) fn lyric_choice(&self) -> Option<&Lyrics> {
         let (id, set) = self.lyrics.as_ref()?;
         self.lyric_prefs
             .choose(id, set)
@@ -996,7 +996,11 @@ impl App {
         if self.mini.busy() {
             self.mini.lyrics_on()
         } else {
-            self.np_open && (self.np_tab == super::NpTab::Lyrics || self.shown_video().is_some())
+            if self.np_open {
+                self.np_tab == super::NpTab::Lyrics || self.shown_video().is_some()
+            } else {
+                self.panels.enabled && self.side_panel() == super::rubioh::Panel::Lyrics
+            }
         }
     }
 
@@ -1263,7 +1267,15 @@ impl App {
             self.listening.retag(song);
         }
         match note {
-            Some(crate::history::Note::Cleared) => self.toast(crate::tr!("settings-history-cleared")),
+            Some(crate::history::Note::Cleared) => {
+                self.discover.reset();
+                self.toast(crate::tr!("settings-history-cleared"));
+            }
+            Some(crate::history::Note::Recent(ticket, tracks)) => {
+                if self.listening_on && !self.hide_explicit {
+                    self.discover.local(ticket, tracks);
+                }
+            }
             Some(crate::history::Note::Exported(n)) => self.toast(crate::tr!("settings-history-exported", count = n)),
             Some(crate::history::Note::Failed(e)) => self.toast(e),
             None => {}

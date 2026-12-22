@@ -39,7 +39,7 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
     }
     // Each page (each album, each search) keeps its own scroll position.
     // A search's Show all too, so closing it goes back to where the results were.
-    let mut area = egui::ScrollArea::vertical().id_salt(("page", &page, app.search_all_shown())).auto_shrink(false);
+    let mut area = egui::ScrollArea::vertical().id_salt(("page", &page, app.search_all_shown(), page == Page::Home && app.discover.more)).auto_shrink(false);
     // At the window's right edge: clear of where it resizes the window.
     ui.spacing_mut().scroll.bar_outer_margin += super::titlebar::edge_inset();
     // Dev hook: YTM_SCROLL=<px> pins the page scroll, for screenshots of lower sections.
@@ -55,6 +55,11 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
             super::transfer::pick_banner(app, ui);
         }
         match &page {
+            Page::Home if app.panels.enabled => {
+                if super::discover::show(app, ui, now) {
+                    home(app, ui, now);
+                }
+            }
             Page::Home => home(app, ui, now),
             Page::Explore => explore(app, ui, now),
             Page::NewReleases => new_releases(app, ui, now),
@@ -72,7 +77,7 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
     app.page_scrolled = out.state.clamped_offset().y;
     selection_bar(app, ui.ctx(), &page, out.inner_rect);
     // Infinite scroll on home: fetch the next shelves when nearing the bottom.
-    if page == Page::Home {
+    if page == Page::Home && (!app.panels.enabled || app.discover.more) {
         let remaining = out.content_size.y - (out.state.clamped_offset().y + out.inner_rect.height());
         if let Some(h) = &mut app.home {
             // A failed fetch reports nothing (it's a quiet request): allow a retry later.
@@ -170,7 +175,7 @@ impl Rows {
 
 /// A page's data hasn't arrived: shimmering placeholders while it loads, a retry if the
 /// request failed.
-fn placeholder(app: &mut App, ui: &mut Ui, now: f64, rows: usize, card: f32) {
+pub(super) fn placeholder(app: &mut App, ui: &mut Ui, now: f64, rows: usize, card: f32) {
     if app.load_failed {
         // Offline: asked again quietly, less often the longer it lasts; reachable, it loads (#366).
         if app.offline {
@@ -751,7 +756,7 @@ fn home_label(title: &str) -> &str {
 
 /// Whether two section titles are one section: YouTube Music sends Listen again as Speed
 /// dial too, so hiding either hides both.
-fn same_home_section(a: &str, b: &str) -> bool {
+pub(super) fn same_home_section(a: &str, b: &str) -> bool {
     let listen_again = |t: &str| matches!(t, "Listen again" | "Speed dial");
     a == b || (listen_again(a) && listen_again(b))
 }
@@ -2197,7 +2202,8 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
             list(ui, &rows, &app.liked, h, true, plain, ListCtx { sel: &mut app.selection, find: &app.find, drag: &mut app.row_drag, movable: false, page: &app.page, own: false, album: None }, &mut app.actions);
         }
         LibTab::Uploads => {
-            ui.horizontal(|ui| {
+            let separate = ui.available_width() < 640.0;
+            ui.horizontal_wrapped(|ui| {
                 if pill(ui, crate::tr!("nav-upload-music"), Some(icon::UPLOAD), true).clicked() {
                     app.pick_uploads(ui.ctx());
                 }
@@ -2208,10 +2214,13 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                     // Picked songs download together from the selection bar.
                     select_pill(ui, &mut app.selection, &app.page);
                 }
-                if let Some(up) = &app.uploads {
+                if !separate && let Some(up) = &app.uploads {
                     find_box_right(ui, &mut app.find, &mut app.selection, &app.page, up);
                 }
             });
+            if separate && let Some(up) = &app.uploads {
+                ui.horizontal(|ui| find_box_right(ui, &mut app.find, &mut app.selection, &app.page, up));
+            }
             ui.add_space(6.0);
             ui.label(RichText::new(crate::tr!("nav-upload-drop")).font(theme::regular(13.0)).color(theme::text_dim()));
             ui.add_space(12.0);
@@ -2231,7 +2240,8 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                 return;
             }
             let Some(songs) = &app.downloads else { return };
-            ui.horizontal(|ui| {
+            let separate = ui.available_width() < 750.0;
+            ui.horizontal_wrapped(|ui| {
                 if !songs.is_empty() {
                     if pill(ui, crate::tr!("ui-play"), Some(icon::PLAY), true).clicked() {
                         app.actions.push(play_all(&app.find, &app.page, songs));
@@ -2245,9 +2255,12 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                 }
                 if !songs.is_empty() {
                     select_pill(ui, &mut app.selection, &app.page);
-                    find_box_right(ui, &mut app.find, &mut app.selection, &app.page, songs);
+                    if !separate { find_box_right(ui, &mut app.find, &mut app.selection, &app.page, songs); }
                 }
             });
+            if separate && !songs.is_empty() {
+                ui.horizontal(|ui| find_box_right(ui, &mut app.find, &mut app.selection, &app.page, songs));
+            }
             // Side by side, as many to a line as fit at 280 wide or more.
             let mut cancel = None;
             let (gap, full) = (8.0, ui.available_width());
@@ -2297,7 +2310,8 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                 ui.label(RichText::new(crate::tr!("nav-empty")).color(theme::text_dim()));
             }
             if !liked.is_empty() {
-                ui.horizontal(|ui| {
+                let separate = ui.available_width() < 640.0;
+                ui.horizontal_wrapped(|ui| {
                     if pill(ui, crate::tr!("ui-play"), Some(icon::PLAY), true).clicked() {
                         app.actions.push(play_all(&app.find, &app.page, liked));
                     }
@@ -2305,8 +2319,11 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                         app.actions.push(Action::Shuffle(liked.clone()));
                     }
                     select_pill(ui, &mut app.selection, &app.page);
-                    find_box_right(ui, &mut app.find, &mut app.selection, &app.page, liked);
+                    if !separate { find_box_right(ui, &mut app.find, &mut app.selection, &app.page, liked); }
                 });
+                if separate {
+                    ui.horizontal(|ui| find_box_right(ui, &mut app.find, &mut app.selection, &app.page, liked));
+                }
                 ui.add_space(10.0);
             }
             list(ui, &rows, &app.liked, liked, true, plain, ListCtx { sel: &mut app.selection, find: &app.find, drag: &mut app.row_drag, movable: false, page: &app.page, own: false, album: None }, &mut app.actions);
@@ -3766,6 +3783,7 @@ fn settings_storage(app: &mut App, ui: &mut Ui) {
         let label = tr!("settings-history");
         setting_row(ui, label, Some(tr!("settings-history-desc")), |ui| {
             if toggle(ui, &mut app.listening_on, label).changed() {
+                app.discover.reset();
                 app.listening.set_on(app.listening_on && crate::backend::reports_plays());
             }
         });
@@ -4120,6 +4138,16 @@ fn settings_themes(app: &mut App, ui: &mut Ui) {
 /// Settings › Appearance: the background, the window and the type.
 fn settings_appearance(app: &mut App, ui: &mut Ui) {
     settings_section(ui, tr!("settings-appearance"), None, None, |ui| {
+        if crate::preset::rubioh::enabled() && app.look().chrome.bar_experiment.is_some() {
+            setting_row(ui, tr!("rubioh-glass"), Some(tr!("rubioh-glass-desc")), |ui| {
+                toggle(ui, &mut app.adaptive_glass, tr!("rubioh-glass"));
+            });
+            divider(ui);
+            setting_row(ui, tr!("rubioh-tint"), Some(tr!("rubioh-tint-desc")), |ui| {
+                percent_stepper(ui, &mut app.cover_tint, (0.0, 1.0, 0.1), tr!("rubioh-more-color"), tr!("rubioh-less-color"));
+            });
+            divider(ui);
+        }
         setting_row(ui, tr!("settings-always-show-seek-knob"), Some(tr!("settings-always-show-seek-knob-desc")), |ui| {
             toggle(ui, &mut app.seek_knob_always, tr!("settings-always-show-seek-knob"));
         });

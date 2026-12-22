@@ -18,6 +18,8 @@ mod suggested;
 mod theme_store;
 mod dev;
 mod glass_bar;
+mod rubioh;
+mod discover;
 mod dialogs;
 mod find;
 mod hotkeys;
@@ -1040,6 +1042,10 @@ pub struct App {
     /// Settings › Content: the suggested songs under your own playlists.
     playlist_suggestions: bool,
     queue_open: bool,
+    panels: rubioh::Panels,
+    adaptive_glass: bool,
+    cover_tint: f32,
+    discover: discover::Discover,
     /// The side Up next's width, as its left edge was last dragged to.
     queue_w: f32,
     /// Where the queue floats over the page in a narrow window, as last drawn.
@@ -1591,7 +1597,7 @@ impl App {
             language,
             updater: None,
             storage: Default::default(),
-            auto_update: get("auto_update").is_none_or(|v| v == "1"),
+            auto_update: get("auto_update").map_or(!crate::preset::rubioh::enabled(), |v| v == "1"),
             update_nightly: crate::update::launch_nightly(
                 get("update_channel").as_deref(),
                 get("last_version").as_deref(),
@@ -1678,10 +1684,10 @@ impl App {
             theme_id: saved_theme(std::env::var("YTM_THEME").ok(), &get),
             chrome_applied: None,
             // Dev hook: YTM_APPEARANCE=light|dark|system tries a mode without saving it.
-            appearance: theme::Appearance::from_key(&dev_var("YTM_APPEARANCE").map(str::to_owned).or_else(|| get("appearance")).unwrap_or_default()),
+            appearance: theme::Appearance::from_key(&dev_var("YTM_APPEARANCE").map(str::to_owned).or_else(|| get("appearance")).unwrap_or_else(|| if crate::preset::rubioh::enabled() { "dark".into() } else {String::new()} )),
             accent_source: AccentSource::from_key(&get("custom_accent").unwrap_or_default()),
             accent_controls: get("accent_controls").is_some_and(|v| v == "1"),
-            anim_bg: get("anim_bg").is_none_or(|v| v == "1"),
+            anim_bg: get("anim_bg").map_or(!crate::preset::rubioh::enabled(), |v| v == "1"),
             bg_speed: shell::load_factor(get("bg_speed"), shell::BG_SPEED),
             bg_brightness: shell::load_factor(get("bg_brightness"), shell::BG_BRIGHTNESS),
             anim_speed: shell::load_anim_speed(get("anim_speed")),
@@ -1689,7 +1695,7 @@ impl App {
             flat_color: get("flat_color").as_deref().and_then(crate::preset::hex),
             glass_on: get("glass_on").is_none_or(|v| v == "1"),
             classic_titlebar: get("classic_titlebar").is_some_and(|v| v == "1"),
-            reactive_bg: get("reactive_bg").is_none_or(|v| v == "1"),
+            reactive_bg: get("reactive_bg").map_or(!crate::preset::rubioh::enabled(), |v| v == "1"),
             visualizer: get("visualizer").is_some_and(|v| v == "1"),
             spectrum_running: false,
             spectrum_setting: get("visualizer").is_some_and(|v| v == "1"),
@@ -1745,6 +1751,10 @@ impl App {
             np_tab: if get("np_art").is_some_and(|v| v == "1") { NpTab::Art } else { NpTab::Lyrics },
             related: Default::default(),
             queue_open: get("queue_open").is_some_and(|v| v == "1"),
+            discover: discover::Discover::default(),
+            adaptive_glass: dev_var("YTM_RUBIOH_GLASS").map_or_else(|| get("rubioh_adaptive").is_some_and(|s|s=="1"), |m|m=="adaptive"),
+            cover_tint: get("rubioh_tint").and_then(|s|s.parse::<f32>().ok()).filter(|f| f.is_finite()).unwrap_or(1.0).clamp(0.0,1.0),
+            panels: rubioh::Panels::new(get("rubioh_panel").as_deref()),
             suggested: Default::default(),
             playlist_suggestions: get("playlist_suggestions").is_none_or(|v| v == "1"),
             queue_w: shell::load_queue_w(get("queue_width")),
@@ -1849,6 +1859,8 @@ impl App {
             Ok("explore") => app.go(Page::Explore),
             Ok("new-releases") => app.go(Page::NewReleases),
             Ok("library") => app.go(Page::Library(LibTab::Playlists)),
+            Ok("albums") => app.go(Page::Library(LibTab::Albums)),
+            Ok("podcasts") => app.go(Page::Library(LibTab::Podcasts)),
             Ok("artists") => app.go(Page::Library(LibTab::Artists)),
             Ok("uploads") => app.go(Page::Library(LibTab::Uploads)),
             Ok("songs") => app.go(Page::Library(LibTab::Saved)),
@@ -1909,13 +1921,14 @@ impl App {
         if let Some(c) = std::fs::read(app.backend.data_dir().join(HOME_CACHE))
             .ok()
             .and_then(|b| serde_json::from_slice::<HomeCache>(&b).ok())
-            .filter(|c| c.logged_in == app.logged_in && c.hl == app.locale.hl && c.gl == app.locale.gl && c.videos == app.home_videos && !c.shelves.is_empty())
+            .filter(|c| c.logged_in == app.logged_in && (!c.logged_in || (c.account.is_some() && c.account == app.backend.history_account())) && c.hl == app.locale.hl && c.gl == app.locale.gl && c.videos == app.home_videos && !c.shelves.is_empty())
         {
             app.home = Some(HomeState { chips: c.chips, shelves: c.shelves, continuation: None, loading_more: None, picks_loading: false, picks_expanded: false });
         }
         // Dev hook: YTM_QUEUE opens the queue drawer.
         if std::env::var_os("YTM_QUEUE").is_some() {
             app.queue_open = true;
+            app.panels.dock = rubioh::Panel::Queue;
         }
         jam::dev_hooks(&mut app);
         // Sing as it was left; its worker only starts with the first song that needs it.
@@ -1970,6 +1983,10 @@ impl App {
         self.settings_open = false;
         if matches!(page, Page::Search(_)) {
             self.search_all = None;
+        }
+        if page == Page::Home && self.discover.more {
+            self.discover.more = false;
+            self.discover.invalidate();
         }
         if page == self.page {
             // Clicking the page you're on refreshes it. Not Home, which only the refresh
@@ -2029,6 +2046,7 @@ impl App {
         }
         if self.page == Page::Home {
             self.home_stale = true;
+            self.discover.reset();
         }
         let changed = self.page_changed;
         self.page_loaded();
@@ -2852,6 +2870,9 @@ impl eframe::App for App {
         theme::set_mode(&ctx, light);
         // The mini player, or nothing but the background while the window changes size.
         let layout = self.mini.layout(&ctx);
+        if layout == mini::Layout::Full && !self.fullscreen {
+            self.panels.fit(ctx.content_rect().width(), crate::preset::rubioh::enabled() && look.chrome.bar_experiment.is_some() && !light);
+        }
         // Only the player bar shows the window's material once the pages are covered.
         crate::backdrop::follow(crate::backdrop::shows() && !self.mini.pill_showing(), light && (np < 1.0 || layout != mini::Layout::Full));
         #[cfg(target_os = "linux")]
@@ -3052,7 +3073,10 @@ impl eframe::App for App {
                 .frame(side_frame)
                 .show_separator_line(false)
                 .show(ui, |ui| {
-                    if let (Some([a, px]), Some(bg)) = (app_style.nav_item.cover_tint.filter(|_| !light && !self.flat_bg), self.bg.as_ref()) {
+                    if self.panels.enabled {
+                        let r = ui.max_rect().expand2(egui::vec2(12.0, 0.0)).with_min_y(screen.top()+3.0).with_max_y(ui.max_rect().bottom()+6.0);
+                        rubioh::surface(self,ui,r,false);
+                    } else if let (Some([a, px]), Some(bg)) = (app_style.nav_item.cover_tint.filter(|_| !light && !self.flat_bg), self.bg.as_ref()) {
                         // The cover's blur showing through the top of the sidebar, fading out.
                         let r = ui.max_rect().expand2(egui::vec2(14.0, 0.0));
                         let band = egui::Rect::from_min_size(egui::pos2(r.left(), screen.top()), egui::vec2(r.width(), px));
@@ -3081,8 +3105,9 @@ impl eframe::App for App {
                 floating_slot = Some(shell::floating_rect_beside(look, slot, r.left()).lerp_towards(&shell::floating_rect(look, slot), np));
                 side_foot = Some(side.response.rect.with_min_y(screen.bottom() - self.bar_height()));
             }
-            let q = theme::anim_bool(&ctx, "queue-drawer", self.queue_open && !self.np_open, 0.25).min(1.0);
-            if q > 0.01 && screen.width() < 1000.0 {
+            let q = theme::anim_bool(&ctx, "queue-drawer", self.drawer_open() && !self.np_open, 0.25).min(1.0);
+            let float = if self.panels.enabled {self.panels.floating} else {screen.width() < 1000.0};
+            if q > 0.01 && float {
                 // No room to give it without crushing the page: it floats over that instead,
                 // no wider than its default, since it has no edge to drag narrower here.
                 let w = shell::queue_w(self, (screen.width() - 40.0).min(shell::QUEUE_W.1));
@@ -3090,7 +3115,11 @@ impl eframe::App for App {
                 self.queue_float = Some(r);
                 egui::Area::new(queue_float_layer().id).order(egui::Order::Middle).fixed_pos(r.min).show(&ctx, |ui| {
                     ui.allocate_rect(r, egui::Sense::click_and_drag());
-                    ui.painter().rect_filled(r, 0.0, theme::panel(0.94));
+                    if self.panels.enabled {
+                        rubioh::surface(self,ui,r.shrink(5.0),true);
+                    } else {
+                        ui.painter().rect_filled(r, 0.0, theme::panel(0.94));
+                    }
                     // Its top is still the window's top: the window moves by it, around the heading.
                     titlebar::drag_area(ui, egui::Rect::from_min_size(r.min, egui::vec2(r.width(), titlebar::HEIGHT)), "queue-float");
                     let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(egui::vec2(14.0, 16.0))));
@@ -3099,13 +3128,20 @@ impl eframe::App for App {
                 });
             } else if q > 0.01 {
                 // As wide as it was dragged, leaving the page room beside it.
-                let room = screen.width() - side_w - shell::QUEUE_PAGE_MIN;
+                let room = screen.width() - side_w - if self.panels.enabled && screen.width() >= 900.0 {500.0} else {shell::QUEUE_PAGE_MIN};
                 let w = shell::queue_w(self, room);
                 let panel = egui::Panel::right("queue").resizable(false)
                     .exact_size(w * q)
-                    .frame(egui::Frame::new().fill(theme::panel(0.42)).inner_margin(egui::Margin::symmetric(14, 16)))
+                    .frame(egui::Frame::new().fill(if self.panels.enabled {Color32::TRANSPARENT} else {theme::panel(0.42)}).inner_margin(if self.panels.enabled {egui::Margin::symmetric(24, 24)} else {egui::Margin::symmetric(14,16)}))
                     .show_separator_line(false)
-                    .show(ui, |ui| shell::queue_drawer(self, ui));
+                    .show(ui, |ui| {
+                        if self.panels.enabled {
+                            let r = ui.max_rect().expand(14.0);
+                            rubioh::surface(self, ui, r, true);
+                            ui.set_clip_rect(ui.clip_rect().intersect(r));
+                        }
+                        shell::queue_drawer(self, ui);
+                    });
                 // Once it's all the way out: the left edge drags.
                 if q >= 1.0 {
                     shell::queue_resize_handle(self, &ctx, panel.response.rect, room);
@@ -3113,7 +3149,7 @@ impl eframe::App for App {
             }
             let sheet = app_style.sheet.map_or((Color32::TRANSPARENT, 0), |[a, r]| (theme::glass(a), r as u8));
             let _content = egui::CentralPanel::default()
-                .frame(egui::Frame::new().fill(sheet.0).corner_radius(egui::CornerRadius { nw: sheet.1, ne: 0, sw: 0, se: 0 }).inner_margin(egui::Margin { left: 28, right: 0, top: titlebar::top_margin(14, 42.0), bottom: 0 }))
+                .frame(egui::Frame::new().fill(sheet.0).corner_radius(egui::CornerRadius { nw: sheet.1, ne: 0, sw: 0, se: 0 }).inner_margin(egui::Margin { left: if self.panels.enabled {20} else {28}, right: 0, top: titlebar::top_margin(14, 42.0), bottom: 0 }))
                 .show(ui, |ui| {
                     let glass = crate::shader::glass_ready() && !light;
                     let under_top = glass && app_style.glass.top_bar.is_some();
@@ -3475,6 +3511,9 @@ impl App {
         storage.set_string("anim_bg", b(self.anim_bg));
         // The drawer comes back the way the app was left, like its width does.
         storage.set_string("queue_open", b(self.queue_open));
+        storage.set_string("rubioh_adaptive", b(self.adaptive_glass));
+        storage.set_string("rubioh_tint", format!("{:.2}", self.cover_tint));
+        storage.set_string("rubioh_panel", self.panels.dock.key().to_owned());
         storage.set_string("queue_width", format!("{:.0}", self.queue_w));
         storage.set_string("bg_speed", format!("{:.2}", self.bg_speed));
         storage.set_string("bg_brightness", format!("{:.2}", self.bg_brightness));
@@ -3583,6 +3622,8 @@ fn relaunch() {
 /// The last unfiltered Home feed, shown at launch until the new one arrives.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct HomeCache {
+    #[serde(default)]
+    pub account: Option<String>,
     pub logged_in: bool,
     /// The Song info language and country it came in (older caches: English, US).
     #[serde(default = "english")]
@@ -3904,6 +3945,7 @@ mod art_handover_tests {
 /// package or a Flatpak (which only say a new version is out): updates only apply there.
 /// It can't change while running, and the check touches the disk, so it runs once.
 fn updatable() -> bool {
+    if crate::preset::rubioh::enabled() { return false; }
     static UPDATABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *UPDATABLE.get_or_init(|| crate::update::installed() || crate::update::portable_dir().is_some() || crate::update::packaged())
 }

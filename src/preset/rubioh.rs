@@ -17,8 +17,43 @@ fn parse(value: &str) -> Option<Mode> {
     }
 }
 
+/// The Mac fork defaults to tint. Aeri and the original bar experiment remain
+/// available separately for comparisons and for other platforms.
+pub fn enabled() -> bool {
+    static ACTIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ACTIVE.get_or_init(|| std::env::var("YTM_RUBIOH").map_or(cfg!(target_os = "macos") && !cfg!(test), |v| v == "1"))
+}
+
 pub(super) fn configure(look: &mut Preset) {
-    let Some(mode) = std::env::var("YTM_RUBIOH_GLASS").ok().and_then(|v| parse(&v)) else {
+    if enabled() {
+        let a = &mut look.app;
+        a.nav_item.radius = Some(12.0);
+        a.nav_item.height = 40.0;
+        a.nav_item.slide = 2.0;
+        a.nav_item.playlists_label = "Playlists".into();
+        a.nav_item.selected = 0.18;
+        a.search_look.height = 40.0;
+        a.search_look.max_px = 650.0;
+        a.search_look.focus_ring = 1.0;
+        a.search_look.drop_radius = Some(16.0);
+        a.search_look.drop_ring = 0.12;
+        a.search_look.item_radius = 10.0;
+        a.sidebar = super::SidebarStyle::Transparent;
+        a.sheet = None;
+        a.row_look.radius = 11.0;
+        a.row_look.hover_border = 0.07;
+        a.row_look.menu_dots_across = true;
+        a.menu_look.row_radius = Some(9.0);
+        a.card_look.image_outline = 0.1;
+        a.card_look.title_weight = Weight::Semibold;
+        a.chip_look.fill = Some(0.07);
+        a.chip_look.border = 0.06;
+    }
+    let Some(mode) = std::env::var("YTM_RUBIOH_GLASS")
+        .ok()
+        .and_then(|v| parse(&v))
+        .or_else(|| enabled().then_some(Mode::Tint))
+    else {
         return;
     };
     log::info!("playback bar experiment: {mode:?}");

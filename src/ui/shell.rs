@@ -6,7 +6,7 @@ use egui::emath::GuiRounding as _;
 use egui::{Align2, Color32, Pos2, Rect, Sense, Ui, Vec2, pos2, vec2};
 
 use super::widgets::{self, icon_at, icon_button, named, paint_cover, text_at};
-use super::{Action, App, LibTab, NpTab, Page, Repeat, fmt_time, row_drag};
+use super::{Action, App, LibTab, NpTab, Page, Repeat, fmt_time, row_drag, rubioh};
 use crate::link::{self, Link};
 use crate::model::{Card, Target};
 use crate::shader::Params;
@@ -293,6 +293,10 @@ pub fn background(app: &mut App, ui: &mut Ui, screen: Rect, now: f64) {
     let look = app.look();
     let b = &look.background;
     let painter = ui.painter().clone();
+    if app.panels.enabled && !app.flat_bg && !app.anim_bg && !app.reactive_bg {
+        painter.rect_filled(screen, 0.0, rubioh::BASE);
+        return;
+    }
     // One colour, even where Windows' material would otherwise show through.
     if app.flat_bg {
         painter.rect_filled(screen, 0.0, base_color(app));
@@ -429,7 +433,12 @@ fn sidebar_button(app: &mut App, ui: &Ui, r: Rect, resp: egui::Response) {
         }
     }
     if resp.clicked() {
-        app.sidebar_collapsed = !app.sidebar_collapsed;
+        if app.panels.rail {
+            app.panels.expand_rail();
+            app.sidebar_collapsed = false;
+        } else {
+            app.sidebar_collapsed = !app.sidebar_collapsed;
+        }
     }
 }
 
@@ -558,7 +567,7 @@ pub fn sidebar_w(app: &App, ctx: &egui::Context) -> f32 {
     // width while that's docked (the same room a dragged Up next leaves it).
     let window = ctx.content_rect().width();
     // As far as it's slid out, so the sidebar gives back its room as Up next goes.
-    let q = theme::anim_bool(ctx, "queue-drawer", app.queue_open && !app.np_open, 0.25).min(1.0);
+    let q = theme::anim_bool(ctx, "queue-drawer", app.drawer_open() && !app.np_open, 0.25).min(1.0);
     let queue = if window >= 1000.0 { QUEUE_W.0 * q } else { 0.0 };
     let theme = app.look().app.nav_item.width.unwrap_or(SIDEBAR_W);
     fitted_sidebar_w(dragged_w(app), theme, window - QUEUE_PAGE_MIN - queue)
@@ -603,11 +612,12 @@ pub fn rail_w(app: &App) -> f32 {
 /// Whether the sidebar shows as a rail: the listener's choice, turned around in a theme
 /// that starts as one, so the same button opens and closes it either way.
 pub fn is_rail(app: &App) -> bool {
-    app.sidebar_collapsed != app.look().app.nav_item.rail
+    app.panels.rail || app.sidebar_collapsed != app.look().app.nav_item.rail
 }
 
 /// How collapsed the sidebar is, 0 (full) to 1 (icon rail), eased over the toggle.
 pub fn sidebar_collapse(app: &App, ctx: &egui::Context) -> f32 {
+    if app.panels.rail { return 1.0; }
     let t = ctx.animate_bool_with_time(egui::Id::unique("sidebar-collapse"), is_rail(app), 0.28 * theme::speed());
     // Ease in-out: starts and lands gently in both directions.
     t * t * (3.0 - 2.0 * t)
@@ -678,13 +688,15 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         // Aeri's own mark, whichever app icon is picked; on whole pixels, so it stays sharp.
         let ppp = ui.ctx().pixels_per_point();
         let mark = Rect::from_min_size(r.min.round_to_pixels(ppp), r.size().round_to_pixels(ppp));
-        super::pages::icon_at(ui, crate::appicon::get(crate::appicon::CLASSIC), mark);
+        if app.panels.enabled { rubioh::mark(ui,mark); } else {
+            super::pages::icon_at(ui, crate::appicon::get(crate::appicon::CLASSIC), mark);
+        }
         if cfg!(target_os = "macos") {
             ui.multiply_opacity(a);
         }
         ui.add_space(8.0);
         let logo = app.look().app.top_bar.clone();
-        let text_r = if logo.logo_text.is_empty() {
+        let text_r = if app.panels.enabled { rubioh::title(ui) } else if logo.logo_text.is_empty() {
             ui.label(egui::RichText::new("Aeri").font(theme::bold(22.0)).color(theme::text())).rect
         } else {
             logo_name(ui, &logo, app.accent_color())
@@ -703,10 +715,11 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
 
     let mut go_to: Option<Page> = None;
     let look = NavLook::of(app);
-    let nav_h = if item.rail_labels { lerp(item.height..=item.rail_height.unwrap_or(item.height.max(62.0)), t) } else { lerp(item.height..=item.rail_height.unwrap_or(item.height), t) };
+    let nav_h = if app.panels.enabled { ((ui.available_height() - 176.0) / 8.0 - 6.0).clamp(30.0, 40.0) } else if item.rail_labels { lerp(item.height..=item.rail_height.unwrap_or(item.height.max(62.0)), t) } else { lerp(item.height..=item.rail_height.unwrap_or(item.height), t) };
     let p = app.page.clone();
     let logged_in = app.logged_in;
     let settings_open = app.settings_open;
+    let tinted_nav = app.panels.enabled;
     let nav = |ui: &mut Ui, glyph: char, label: &str, page: Page, selected: bool, go_to: &mut Option<Page>| {
         // Settings open over the page, the page's row isn't the one you're on.
         let selected = selected && (page == Page::Settings || !settings_open);
@@ -743,6 +756,11 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         let rect = rect.shrink2(vec2(item.side_margin, 0.0));
         let fill_rect = if item.hover_zoom != 1.0 { Rect::from_center_size(rect.center(), rect.size() * (1.0 + (item.hover_zoom - 1.0) * h)) } else { rect };
         let icon_fg = nav_bg(ui, look, fill_rect, h, s);
+        if tinted_nav && s > 0.0 {
+            let hue = accent;
+            ui.painter().rect_filled(fill_rect, look.radius, theme::with_alpha(hue,0.22*s));
+            ui.painter().rect_stroke(fill_rect, look.radius,(1.0,theme::glass(0.16*s)),egui::StrokeKind::Inside);
+        }
         if item.press > 0.0 && resp.is_pointer_button_down_on() {
             ui.painter().rect_filled(rect, look.radius, theme::glass(item.press));
         }
@@ -768,9 +786,17 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
             *go_to = Some(page);
         }
     };
-    nav(ui, icon::HOUSE, crate::tr!("settings-home"), Page::Home, p == Page::Home, &mut go_to);
+    nav(ui, icon::HOUSE, if app.panels.enabled {crate::tr!("rubioh-discover")} else {crate::tr!("settings-home")}, Page::Home, p == Page::Home, &mut go_to);
     nav(ui, icon::COMPASS, crate::tr!("nav-explore"), Page::Explore, matches!(p, Page::Explore | Page::NewReleases | Page::Mood(_)), &mut go_to);
-    nav(ui, icon::LIBRARY, crate::tr!("nav-library"), Page::Library(LibTab::Playlists), matches!(p, Page::Library(_)), &mut go_to);
+    let shortcuts = app.panels.enabled && ui.available_height() > 6.0 * (nav_h + 6.0) + 145.0;
+    let tabs = [(icon::HEART,LibTab::Songs),(icon::DISC_3,LibTab::Albums),(icon::USER,LibTab::Artists),(icon::DOWNLOAD,LibTab::Downloads)];
+    let library = matches!(p, Page::Library(tab) if !shortcuts || !tabs.iter().any(|(_,t)| *t==tab));
+    nav(ui, icon::LIBRARY, crate::tr!("nav-library"), Page::Library(LibTab::Playlists), library, &mut go_to);
+    if shortcuts {
+        for (glyph,tab) in tabs {
+            nav(ui,glyph,tab.label(),Page::Library(tab),p==Page::Library(tab),&mut go_to);
+        }
+    }
     let jam_label = match app.jam.member_count() {
         n if app.jam.active() && n > 0 => crate::tr!("jam-listening-count", count = n),
         _ => crate::tr!("nav-listen-together").to_owned(),
@@ -814,8 +840,10 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 // Too wide to squeeze: cross-fade the message and the rail's icon.
                 if t < 0.5 {
                     ui.multiply_opacity(1.0 - 2.0 * t);
-                    widgets::note(ui, crate::tr!("nav-sign-in-playlists"), egui::TextStyle::Body.resolve(ui.style()), theme::text_dim());
-                    ui.add_space(8.0);
+                    if !app.panels.enabled || list_h >= 85.0 {
+                        widgets::note(ui, crate::tr!("nav-sign-in-playlists"), egui::TextStyle::Body.resolve(ui.style()), theme::text_dim());
+                        ui.add_space(8.0);
+                    }
                     if widgets::pill(ui, crate::tr!("nav-sign-in"), Some(icon::CIRCLE_USER), false).clicked() {
                         app.start_sign_in(ui.ctx());
                     }
@@ -1847,6 +1875,14 @@ pub fn floating_bar(app: &mut App, ui: &mut Ui, slot: Rect, now: f64) {
     let flat = flat_bar_color(app);
     let glass = look.app.glass.bar.filter(|_| crate::shader::glass_ready() && !theme::light() && flat.is_none());
     if let Some(mode) = look.chrome.bar_experiment.filter(|_| !theme::light() && flat.is_none()) {
+        use crate::preset::rubioh::Mode;
+        let mode = if !crate::preset::rubioh::enabled() || mode == Mode::Live {
+            mode
+        } else if app.adaptive_glass {
+            Mode::Adaptive
+        } else {
+            Mode::Tint
+        };
         super::glass_bar::paint(app, ui, r, radius, mode, glass, now);
     } else {
         if let Some(g) = glass {
@@ -2831,7 +2867,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
         app.toggle_queue();
     }
     // Not lit for a song without lyrics: now playing shows its artwork instead.
-    let lyrics_on = app.np_open && app.np_tab == NpTab::Lyrics && !app.no_lyrics();
+    let lyrics_on = if app.panels.enabled && !app.np_open {app.side_panel()==rubioh::Panel::Lyrics} else {app.np_open && app.np_tab == NpTab::Lyrics && !app.no_lyrics()};
     if fold < 3 && right_btn(ui, icon::MIC_VOCAL, crate::tr!("settings-lyrics"), lyrics_on).clicked() {
         app.toggle_lyrics();
     }
@@ -3126,6 +3162,13 @@ pub fn queue_drawer(app: &mut App, ui: &mut Ui) {
     if let Some(b) = super::titlebar::buttons_rect(ui.ctx()).filter(|b| b.left() < ui.max_rect().right() && b.bottom() > top) {
         ui.add_space(b.bottom() + 8.0 - top);
     }
+    if app.panels.enabled {
+        rubioh::track_header(app,ui);
+        if app.side_panel()==rubioh::Panel::Lyrics {
+            rubioh::lyrics(app,ui);
+            return;
+        }
+    }
     let q = &app.look().app;
     // The card is dark in light mode too: what's on it stays white.
     let mut white_on_card = false;
@@ -3152,7 +3195,7 @@ pub fn queue_drawer(app: &mut App, ui: &mut Ui) {
                 icon_button(ui, icon::X, 16.0, crate::tr!("ui-close-queue"), false)
             };
             if close.clicked() {
-                app.queue_open = false;
+                if app.panels.enabled {app.panels.set(rubioh::Panel::Closed);} else {app.queue_open = false;}
             }
             // Picking songs out of the queue, for what to do with them at once below the
             // list: Clear queue and Save queue stand down, so neither reads as working on
@@ -3252,7 +3295,8 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str) {
     let at = (app.queue.index, app.queue.current().map(|t| t.id.clone()));
     if ui.data(|d| d.get_temp::<(Option<usize>, Option<String>)>(shown)).as_ref() != Some(&at) {
         ui.data_mut(|d| d.insert_temp(shown, at));
-        area = area.vertical_scroll_offset(start as f32 * widgets::row_height(ui));
+        let upcoming = app.panels.enabled && !app.np_open && app.queue.current().is_some();
+        area = area.vertical_scroll_offset((start + usize::from(upcoming)) as f32 * widgets::row_height(ui));
     }
     ui.data_mut(|d| d.insert_temp(egui::Id::unique("in-queue"), differs));
     // A pick made while picking goes on `sel` once the list is done with `app.queue`; the

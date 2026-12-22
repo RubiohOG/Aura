@@ -114,6 +114,7 @@ enum Msg {
     /// cleared).
     Drop,
     Clear,
+    Recent(u64, String),
     Export(PathBuf),
     Quit,
 }
@@ -121,6 +122,7 @@ enum Msg {
 /// What the writer reports back, for the UI to show.
 pub enum Note {
     Cleared,
+    Recent(u64, Vec<crate::model::Track>),
     Exported(usize),
     Failed(String),
 }
@@ -256,6 +258,10 @@ impl History {
         let _ = self.tx.send(Msg::Clear);
     }
 
+    pub fn recent(&self, ticket: u64, account: String) {
+        let _ = self.tx.send(Msg::Recent(ticket, account));
+    }
+
     pub fn export(&self, path: PathBuf) {
         let _ = self.tx.send(Msg::Export(path));
     }
@@ -352,6 +358,9 @@ fn run(dir: &Path, status: &AudioStatus, rx: &Receiver<Msg>, notes: &Sender<Note
                     Err(e) => Note::Failed(format!("{e:#}")),
                 });
             }
+            Msg::Recent(ticket, account) => {
+                let _ = notes.send(Note::Recent(ticket, recent(&db, &account).unwrap_or_default()));
+            }
             Msg::Export(path) => {
                 if let Some(r) = &mut row {
                     let heard_ms = heard(r);
@@ -445,6 +454,40 @@ fn open_at(path: &Path) -> anyhow::Result<Connection> {
 
 fn schema(db: &Connection) -> rusqlite::Result<i32> {
     db.pragma_query_value(None, "user_version", |r| r.get(0))
+}
+
+/// The writer owns SQLite. Limit the lookback and preserve the order of the
+/// last qualifying play for each song, even when a later play was skipped.
+fn recent(db: &Connection, account: &str) -> rusqlite::Result<Vec<crate::model::Track>> {
+    use crate::model::{Link, Thumb, Track};
+    if account.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut tracks = Vec::<Track>::new();
+    let mut songs = db.prepare(
+        "SELECT s.id,s.title,s.album_id,s.album,s.art,p.length_ms,p.heard_ms
+         FROM plays p JOIN songs s ON s.id=p.song_id
+         WHERE p.account=?1 ORDER BY p.started_ms DESC,p.id DESC LIMIT 100",
+    )?;
+    let mut links = db.prepare("SELECT artist_id,name FROM song_artists WHERE song_id=?1 ORDER BY pos")?;
+    let mut rows = songs.query([account])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let len = row.get::<_, Option<i64>>(5)?.and_then(|ms| u64::try_from(ms).ok());
+        if !counts(row.get::<_, i64>(6)?.max(0) as u64, len) || tracks.iter().any(|t| t.id == id) { continue; }
+        let artists = links.query_map([&id], |r| Ok(Link { id: r.get(0)?, name: r.get(1)? }))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let album_id = row.get(2)?;
+        tracks.push(Track {
+            id, title: row.get(1)?, artists,
+            album: row.get::<_, Option<String>>(3)?.map(|name| Link { name, id: album_id }),
+            thumbs: row.get::<_, Option<String>>(4)?.map(|url| Thumb { url, width: 256, height: 256 }).into_iter().collect(),
+            duration: len.map(|ms| (ms/1000) as u32),
+            ..Track::default()
+        });
+        if tracks.len() == 20 { break; }
+    }
+    Ok(tracks)
 }
 
 fn migrate(db: &Connection) -> anyhow::Result<()> {
@@ -656,6 +699,34 @@ mod tests {
 
     fn song(id: &str) -> Song {
         Song { id: id.into(), title: format!("Song {id}"), artists: vec![(Some("UC1".into()), "Artist".into())], album: None, length_ms: Some(200_000), art: None }
+    }
+
+    #[test]
+    fn discover_local_history_is_scoped_recent_distinct_and_clearable() {
+        let dir = temp_dir();
+        let mut db = Connection::open_in_memory().unwrap();
+        migrate(&db).unwrap();
+        for (i, (account, id, duration)) in [
+            ("a-primary", "old", 150_000),
+            ("a-other", "wrong-channel", 150_000),
+            ("a-primary", "new", 150_000),
+            ("b-primary", "wrong-account", 150_000),
+            ("a-primary", "old", 20_000),
+            ("a-primary", "new", 150_000),
+            ("a-primary", "skipped", 900),
+        ].into_iter().enumerate() {
+            let play = begin(&mut db, &song(id), Some(account), None, i as u64).unwrap();
+            finish(&db, play, duration, End::Changed).unwrap();
+        }
+        let tracks = recent(&db, "a-primary").unwrap();
+        assert_eq!(tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["new", "old"]);
+        assert_eq!(tracks[0].duration, Some(200));
+        assert_eq!(tracks[0].first_artist_id(), Some("UC1"));
+        assert_eq!(recent(&db, "b-primary").unwrap()[0].id, "wrong-account");
+        assert!(recent(&db, "").unwrap().is_empty());
+        clear(&db, &dir).unwrap();
+        assert!(recent(&db, "a-primary").unwrap().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn temp_dir() -> PathBuf {
