@@ -5,6 +5,8 @@
 //! units (1 rem = 10 px). No code may branch on a theme's id: everything a theme can do is a
 //! field here, available to all of them. Covers live in `assets/themes/covers/<id>.jpg`.
 
+pub mod rubioh;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{OnceLock, RwLock};
@@ -1166,6 +1168,8 @@ pub struct Chrome {
     pub glass: f32,
     pub radius: f32,
     pub player_bar: PlayerBar,
+    #[serde(skip)]
+    pub bar_experiment: Option<rubioh::Mode>,
     pub bar_height: f32,
     /// A floating bar's corner radius (full pill past half its height).
     pub bar_radius: f32,
@@ -1304,6 +1308,7 @@ impl Default for Chrome {
             glass: 1.0,
             radius: 18.0,
             player_bar: PlayerBar::Docked,
+            bar_experiment: None,
             bar_height: 72.0,
             bar_radius: 18.0,
             bar_color: String::new(),
@@ -2162,6 +2167,7 @@ pub fn all() -> &'static [Preset] {
             _ => 2,
         };
         v.sort_by_key(|p| (rank(p), p.name.to_lowercase()));
+        rubioh::configure(&mut v[0]);
         v
     })
 }

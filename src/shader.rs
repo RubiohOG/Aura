@@ -835,6 +835,10 @@ pub struct Frost {
 /// How a frost differs from the usual one that blurs in what's around its panel too.
 #[derive(Clone, Copy, Default)]
 struct Edges {
+    /// The playback bar sits at the bottom, at the origin of the GL frame.
+    bottom_bar: bool,
+    /// Only the experimental playback bar can vouch for a still backdrop.
+    backdrop: Option<egui::Id>,
     /// Samples only from inside the panel, its edge pixels repeated past it, so nothing
     /// outside it bleeds in.
     contained: bool,
@@ -854,7 +858,28 @@ struct GlassProgram {
     step: Option<glow::UniformLocation>,
 }
 
+/// The first blur texture is shared by all surfaces. Any other frost pass
+/// overwrites it, even if the two surfaces happen to have identical bounds.
+#[derive(Clone, Copy, PartialEq)]
+struct BarFrame {
+    backdrop: egui::Id,
+    region: [i32; 4],
+    sigma: f32,
+}
+
+#[derive(Default)]
+struct LastBlur(Option<BarFrame>);
+
+impl LastBlur {
+    fn reuse(&mut self, next: Option<BarFrame>) -> bool {
+        let hit = next.is_some() && self.0 == next;
+        self.0 = next;
+        hit
+    }
+}
+
 struct GlassGl {
+    last_blur: LastBlur,
     down: GlassProgram,
     up: GlassProgram,
     show: GlassProgram,
@@ -863,8 +888,9 @@ struct GlassGl {
     vao: glow::VertexArray,
     fbo: glow::Framebuffer,
     tex: [glow::Texture; LEVELS],
-    /// The window's size the textures were made for.
+    /// The window and the height actually needed by its blur pyramid.
     size: [i32; 2],
+    rows: i32,
 }
 
 static GLASS: OnceLock<Mutex<Option<GlassGl>>> = OnceLock::new();
@@ -916,6 +942,8 @@ pub fn shrink_glass(gl: &glow::Context) {
     let mut guard = glass.lock().unwrap();
     let Some(g) = guard.as_mut().filter(|g| g.size != [0, 0]) else { return };
     g.size = [0, 0];
+    g.rows = 0;
+    g.last_blur = LastBlur::default();
     unsafe {
         for t in g.tex {
             gl.bind_texture(glow::TEXTURE_2D, Some(t));
@@ -962,7 +990,7 @@ fn make_glass(gl: &glow::Context) -> anyhow::Result<GlassGl> {
             }
             tex.push(t);
         }
-        Ok(GlassGl { down, up, show, show_loc, vao, fbo, tex: tex.try_into().map_err(|_| anyhow::anyhow!("textures"))?, size: [0, 0] })
+        Ok(GlassGl { last_blur: LastBlur::default(), down, up, show, show_loc, vao, fbo, tex: tex.try_into().map_err(|_| anyhow::anyhow!("textures"))?, size: [0, 0], rows: 0 })
     }
 }
 
@@ -971,17 +999,22 @@ pub fn frost(painter: &egui::Painter, rect: egui::Rect, f: Frost) {
     frost_bright(painter, rect, f, 1.0);
 }
 
+/// Reuse the last filtered backdrop only if nothing else has drawn into it.
+pub fn frost_bar(painter: &egui::Painter, rect: egui::Rect, f: Frost, backdrop: Option<egui::Id>) {
+    frost_with(painter, rect, f, 1.0, Edges { bottom_bar: true, backdrop, ..Default::default() });
+}
+
 /// `frost` that blurs only what's inside `rect`, its edge pixels repeated past it, so what's
 /// beside the panel doesn't smear in. With `feather` points, it also fades out at its left
 /// and right ends.
 pub fn frost_contained(painter: &egui::Painter, rect: egui::Rect, f: Frost, feather: f32) {
-    frost_with(painter, rect, f, 1.0, Edges { contained: true, feather, tame: 0.0 });
+    frost_with(painter, rect, f, 1.0, Edges { contained: true, feather, ..Default::default() });
 }
 
 /// `frost_contained` for glass with controls on it: its highlights rolled off by `tame` (0 to
 /// 1) so bright art blurred under them doesn't wash them out, while dark parts stay as dark.
 pub fn frost_under_controls(painter: &egui::Painter, rect: egui::Rect, f: Frost, feather: f32, tame: f32) {
-    frost_with(painter, rect, f, 1.0, Edges { contained: true, feather, tame });
+    frost_with(painter, rect, f, 1.0, Edges { contained: true, feather, tame, ..Default::default() });
 }
 
 /// `frost`, with `brightness()` in the filter too.
@@ -1053,19 +1086,19 @@ fn crop_px(show: [i32; 4], full: [i32; 4], pad: i32, snap: i32, [sw, sh]: [i32; 
     (x1 > x0 && y1 > y0).then_some([x0, y0, x1, y1])
 }
 
+// Preserve the screen's texel grid. A bottom bar only needs rows up to the
+// padded crop. Grow once if another surface shares the textures, never
+// alternate between two allocations in the same frame.
+fn blur_rows(old_size: [i32; 2], old_rows: i32, size: [i32; 2], top: i32, bottom_bar: bool) -> i32 {
+    let needed = if bottom_bar { top } else { size[1] };
+    if old_size == size { old_rows.max(needed) } else { needed }
+}
+
 unsafe fn draw_frost(gl: &glow::Context, g: &mut GlassGl, info: &egui::PaintCallbackInfo, f: Frost, bright: f32, edges: Edges) {
     unsafe {
         let [sw, sh] = info.screen_size_px.map(|v| v as i32);
         if sw <= 0 || sh <= 0 {
             return;
-        }
-        if g.size != [sw, sh] {
-            // Textures follow the window: half, a quarter, ... of it. Under 2 MB at 1080p.
-            g.size = [sw, sh];
-            for (i, t) in g.tex.iter().enumerate() {
-                gl.bind_texture(glow::TEXTURE_2D, Some(*t));
-                gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, (sw >> (i + 1)).max(1), (sh >> (i + 1)).max(1), 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
-            }
         }
         let vp = info.viewport_in_pixels();
         // What of the panel can show: inside its clip and on the screen. egui hands every
@@ -1085,9 +1118,24 @@ unsafe fn draw_frost(gl: &glow::Context, g: &mut GlassGl, info: &egui::PaintCall
         // it repeats, so all of it is read.
         let full = [vp.left_px, vp.from_bottom_px, vp.left_px + vp.width_px, vp.from_bottom_px + vp.height_px];
         let Some([x0, y0, x1, y1]) = crop_px(if edges.contained { full } else { [cl, cb, cr, ct] }, full, pad, 1 << n, [sw, sh]) else { return };
+        let rows = blur_rows(g.size, g.rows, [sw, sh], y1, edges.bottom_bar);
+        if g.size[0] != sw || g.rows != rows {
+            log::trace!("glass storage: {sw}x{rows} (screen {sw}x{sh})");
+            g.rows = rows;
+            g.last_blur = LastBlur::default();
+            for (i, t) in g.tex.iter().enumerate() {
+                gl.bind_texture(glow::TEXTURE_2D, Some(*t));
+                gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, (sw >> (i + 1)).max(1), (rows >> (i + 1)).max(1), 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
+            }
+        }
+        if g.size != [sw, sh] {
+            // A taller window can leave the crop unchanged but move the content.
+            g.size = [sw, sh];
+            g.last_blur = LastBlur::default();
+        }
         // Level `i`'s region and its texture's size.
         let lv = |i: usize| (x0 >> (i + 1), y0 >> (i + 1), (x1 >> (i + 1)).max((x0 >> (i + 1)) + 1), (y1 >> (i + 1)).max((y0 >> (i + 1)) + 1));
-        let tex_size = |i: usize| ((sw >> (i + 1)).max(1) as f32, (sh >> (i + 1)).max(1) as f32);
+        let tex_size = |i: usize| ((sw >> (i + 1)).max(1) as f32, (rows >> (i + 1)).max(1) as f32);
         let src_box = |i: usize| {
             let (a, b, c, d) = lv(i);
             let (w, h) = tex_size(i);
@@ -1117,11 +1165,6 @@ unsafe fn draw_frost(gl: &glow::Context, g: &mut GlassGl, info: &egui::PaintCall
         gl.disable(glow::BLEND);
         gl.bind_vertex_array(Some(g.vao));
         gl.active_texture(glow::TEXTURE0);
-        gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(g.fbo));
-        gl.framebuffer_texture_2d(glow::DRAW_FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(g.tex[0]), 0);
-        let (a, b, c, d) = lv(0);
-        gl.blit_framebuffer(x0, y0, x1, y1, a, b, c, d, glow::COLOR_BUFFER_BIT, glow::LINEAR);
-        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(g.fbo));
         let set = |p: &GlassProgram, src: [f32; 4], lim: [f32; 4], step: [f32; 2]| {
             gl.use_program(Some(p.program));
             gl.uniform_1_i32(p.tex.as_ref(), 0);
@@ -1129,25 +1172,37 @@ unsafe fn draw_frost(gl: &glow::Context, g: &mut GlassGl, info: &egui::PaintCall
             gl.uniform_4_f32(p.lim.as_ref(), lim[0], lim[1], lim[2], lim[3]);
             gl.uniform_2_f32(p.step.as_ref(), step[0], step[1]);
         };
-        // Down...
-        for i in 1..n {
-            gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(g.tex[i]), 0);
-            let (a, b, c, d) = lv(i);
-            gl.viewport(a, b, c - a, d - b);
-            gl.bind_texture(glow::TEXTURE_2D, Some(g.tex[i - 1]));
-            let (w, h) = tex_size(i - 1);
-            set(&g.down, src_box(i - 1), lim(i - 1), [offset / w, offset / h]);
-            gl.draw_arrays(glow::TRIANGLES, 0, 3);
+        let next = edges.backdrop.map(|backdrop| BarFrame { backdrop, region: [x0, y0, x1, y1], sigma });
+        let hit = g.last_blur.reuse(next);
+        if next.is_some() {
+            log::trace!("bar blur: {}", if hit { "reuse" } else { "refresh" });
         }
-        // ... and back up.
-        for i in (0..n.saturating_sub(1)).rev() {
-            gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(g.tex[i]), 0);
-            let (a, b, c, d) = lv(i);
-            gl.viewport(a, b, c - a, d - b);
-            gl.bind_texture(glow::TEXTURE_2D, Some(g.tex[i + 1]));
-            let (w, h) = tex_size(i + 1);
-            set(&g.up, src_box(i + 1), lim(i + 1), [offset * 0.5 / w, offset * 0.5 / h]);
-            gl.draw_arrays(glow::TRIANGLES, 0, 3);
+        if !hit {
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(g.fbo));
+            gl.framebuffer_texture_2d(glow::DRAW_FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(g.tex[0]), 0);
+            let (a, b, c, d) = lv(0);
+            gl.blit_framebuffer(x0, y0, x1, y1, a, b, c, d, glow::COLOR_BUFFER_BIT, glow::LINEAR);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(g.fbo));
+            // Down...
+            for i in 1..n {
+                gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(g.tex[i]), 0);
+                let (a, b, c, d) = lv(i);
+                gl.viewport(a, b, c - a, d - b);
+                gl.bind_texture(glow::TEXTURE_2D, Some(g.tex[i - 1]));
+                let (w, h) = tex_size(i - 1);
+                set(&g.down, src_box(i - 1), lim(i - 1), [offset / w, offset / h]);
+                gl.draw_arrays(glow::TRIANGLES, 0, 3);
+            }
+            // ... and back up.
+            for i in (0..n.saturating_sub(1)).rev() {
+                gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(g.tex[i]), 0);
+                let (a, b, c, d) = lv(i);
+                gl.viewport(a, b, c - a, d - b);
+                gl.bind_texture(glow::TEXTURE_2D, Some(g.tex[i + 1]));
+                let (w, h) = tex_size(i + 1);
+                set(&g.up, src_box(i + 1), lim(i + 1), [offset * 0.5 / w, offset * 0.5 / h]);
+                gl.draw_arrays(glow::TRIANGLES, 0, 3);
+            }
         }
         // Onto the frame, in the panel's shape.
         gl.bind_framebuffer(glow::FRAMEBUFFER, None);
@@ -1322,6 +1377,48 @@ mod tests {
         let hidden = crop_px([650, 100, 750, 300], full, pad, snap, [1007, 800]).unwrap();
         assert_eq!([hidden[0], hidden[2]], [uncut[0], uncut[2]]);
         assert_eq!([hidden[1], hidden[3]], [48, 352]);
+    }
+
+    #[test]
+    fn bottom_bar_storage_covers_all_levels_without_thrashing() {
+        let size = [1240, 780];
+        let rows = super::blur_rows([0, 0], 0, size, 224, true);
+        assert_eq!(rows, 224);
+        assert_eq!(super::blur_rows(size, rows, size, 200, true), rows);
+        let full = super::blur_rows(size, rows, size, 610, false);
+        assert_eq!(full, size[1]);
+        assert_eq!(super::blur_rows(size, full, size, 224, true), full);
+        assert_eq!(super::blur_rows(size, full, [780, 595], 224, true), 224);
+        for height in [595, 780, 940, 1964] {
+            for n in 1..LEVELS {
+                let area = [16, 16, 1224, 104];
+                let top = super::crop_px(area, area, super::blur_reach(n, 2.0), 1 << n, [1240, height]).unwrap()[3];
+                let rows = super::blur_rows([0, 0], 0, [1240, height], top, true);
+                assert!(rows <= height);
+                for level in 1..=n {
+                    assert!((rows >> level).max(1) >= (top >> level).max(1));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bar_blur_requires_an_uninterrupted_match() {
+        let mut last = super::LastBlur::default();
+        let frame = super::BarFrame { backdrop: egui::Id::unique(1), region: [0, 0, 80, 20], sigma: 18.0 };
+        assert!(!last.reuse(Some(frame)));
+        assert!(last.reuse(Some(frame)));
+        assert!(!last.reuse(None));
+        assert!(!last.reuse(None));
+        assert!(!last.reuse(Some(frame)));
+        for changed in [
+            super::BarFrame { region: [1, 0, 81, 20], ..frame },
+            super::BarFrame { sigma: 20.0, ..frame },
+            super::BarFrame { backdrop: egui::Id::unique(2), ..frame },
+        ] {
+            assert!(!last.reuse(Some(changed)));
+            assert!(!last.reuse(Some(frame)));
+        }
     }
 
     #[test]

@@ -1846,16 +1846,20 @@ pub fn floating_bar(app: &mut App, ui: &mut Ui, slot: Rect, now: f64) {
     let bar_alpha = look.app.bar_alpha.clamp(0.0, 1.0);
     let flat = flat_bar_color(app);
     let glass = look.app.glass.bar.filter(|_| crate::shader::glass_ready() && !theme::light() && flat.is_none());
-    if let Some(g) = glass {
-        crate::shader::frost(ui.painter(), r, crate::shader::Frost { look: g, radius, opacity: 1.0, fade: 0.0 });
+    if let Some(mode) = look.chrome.bar_experiment.filter(|_| !theme::light() && flat.is_none()) {
+        super::glass_bar::paint(app, ui, r, radius, mode, glass, now);
+    } else {
+        if let Some(g) = glass {
+            crate::shader::frost(ui.painter(), r, crate::shader::Frost { look: g, radius, opacity: 1.0, fade: 0.0 });
+        }
+        // With no real blur: the art's colour through it, what a blur of the page would show.
+        let fill = if glass.is_some() { bar_fill(flat, look, bar_alpha) } else { bar_fill(flat, look, (bar_alpha + 0.07).min(1.0)) };
+        let fill = match look.chrome.bar_np_alpha.filter(|_| app.np_open) {
+            Some(a) => theme::shade(a),
+            None => fill,
+        };
+        ui.painter().rect_filled(r, radius, fill);
     }
-    // With no real blur: the art's colour through it, what a blur of the page would show.
-    let fill = if glass.is_some() { bar_fill(flat, look, bar_alpha) } else { bar_fill(flat, look, (bar_alpha + 0.07).min(1.0)) };
-    let fill = match look.chrome.bar_np_alpha.filter(|_| app.np_open) {
-        Some(a) => theme::shade(a),
-        None => fill,
-    };
-    ui.painter().rect_filled(r, radius, fill);
     let edge = look.chrome.bar_border_alpha.unwrap_or(if look.app.bar_border { 0.14 } else { 0.08 });
     if !(look.chrome.bar_np_no_edge && app.np_open) {
         let c = crate::preset::colour(&look.chrome.bar_edge_color).map_or(theme::glass(edge), |c| theme::with_alpha(c, edge));
@@ -2138,11 +2142,19 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     let above = look.chrome.progress_at == crate::preset::ProgressAt::AboveTransport;
     // Over the transport, as wide as a third of the bar.
     let track_rect = if above { Rect::from_center_size(pos2(full.center().x + look.chrome.transport_shift + look.chrome.transport_shift_frac * full.width(), track_rect.center().y), vec2(look.chrome.progress_width_frac.map_or((full.width() * 0.34).clamp(220.0, 520.0), |f| (full.width() * f).max(160.0)), track_rect.height())) } else { track_rect };
-    // The time sits over the line, the line coming down to make room.
+    // Leave room for the longer time labels on hour-long recordings.
+    let inline = (chrome.bar_experiment.is_some() && total > 0.0 && total < 3599.5 && !app.tempo_on)
+        .then(|| super::glass_bar::inline(full)).flatten();
+    let track_rect = inline.map_or(track_rect, |(_, seek)| seek);
     let time_over = above && look.chrome.time_at == crate::preset::TimeAt::AboveProgress;
-    let edge_y = if time_over { track_rect.top() + 24.0 } else if above { track_rect.top() + 7.0 } else if at_bottom { track_rect.bottom() - progress_px } else { track_rect.top() };
+    let edge_y = if inline.is_some() { full.center().y - progress_px * 0.5 } else if time_over { track_rect.top() + 24.0 } else if above { track_rect.top() + 7.0 } else if at_bottom { track_rect.bottom() - progress_px } else { track_rect.top() };
     // The bar's clip would cut a target centred on a line along its edge: those grow inward.
-    let bar_hit = if above {
+    let bar_hit = if inline.is_some() {
+        // The entire inline thumb is within the bar. Include both end caps
+        // in the track's hit area instead of creating another floating layer.
+        let line = Rect::from_min_size(pos2(track_rect.left(), edge_y - 6.0), vec2(track_rect.width(), 14.0));
+        line.expand2(vec2(chrome.progress_thumb_px, 0.0))
+    } else if above {
         Rect::from_min_size(pos2(track_rect.left(), edge_y - 6.0), vec2(track_rect.width(), 14.0))
     } else if at_bottom {
         Rect::from_min_max(pos2(track_rect.left(), full.bottom() - 14.0), pos2(track_rect.right(), full.bottom()))
@@ -2159,8 +2171,8 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     // narrow window's queue floats over it.
     let knob_at = pos2(track_rect.left() + track_rect.width() * if total > 0.0 { pos / total } else { 0.0 }, edge_y + progress_px / 2.0);
     let knob_rect = Rect::from_center_size(knob_at, chrome.progress_thumb_pill.map_or(Vec2::splat(2.0 * chrome.progress_thumb_px), |[w, h]| vec2(w, h)));
-    let always = progress_thumb && app.seek_knob_always && total > 0.0 && !app.queue_float.is_some_and(|q| q.intersects(knob_rect));
-    let knob_resp = always.then(|| {
+    let always = progress_thumb && (inline.is_some() || app.seek_knob_always) && total > 0.0 && !app.queue_float.is_some_and(|q| q.intersects(knob_rect));
+    let knob_resp = (always && inline.is_none()).then(|| {
         let knob = egui::Area::new(ui.scope_id().with("seek-knob-hit")).order(egui::Order::Middle).constrain(false).fixed_pos(knob_rect.min).show(ui.ctx(), |ui| ui.allocate_rect(knob_rect, Sense::click_and_drag()));
         ui.ctx().move_to_top(knob.response.layer_id);
         knob.inner.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -2172,11 +2184,11 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     // YouTube's "Most replayed" graph, risen over a line along the top edge with Alt held over
     // the bar. Shown, it's part of the strip above the line: pointed at, it stays up, and a
     // click on it seeks there.
-    let heat = (!above && !at_bottom && total > 0.0).then(|| app.heatmap(total).cloned()).flatten();
+    let heat = (inline.is_none() && !above && !at_bottom && total > 0.0).then(|| app.heatmap(total).cloned()).flatten();
     let heat_id = ui.scope_id().with("heat-shown");
     let heat_was = if heat.is_some() { ui.ctx().data(|d| d.get_temp::<f32>(heat_id)).unwrap_or(0.0) } else { 0.0 };
     let lip = Rect::from_min_max(pos2(track_rect.left(), edge_y - SEEK_LIP.max(HEAT_H * heat_was)), pos2(track_rect.right(), edge_y));
-    let lip_resp = (!above && !at_bottom && total > 0.0).then(|| {
+    let lip_resp = (inline.is_none() && !above && !at_bottom && total > 0.0).then(|| {
         let area = egui::Area::new(ui.scope_id().with("seek-lip-hit")).order(egui::Order::Middle).constrain(false).fixed_pos(lip.min).show(ui.ctx(), |ui| ui.allocate_rect(lip, Sense::click_and_drag()));
         // Kept above what can be over the page there, or it would take the press: now playing
         // (the bar has a layer of its own over it then, kept above the sheet), or the narrow
@@ -2254,7 +2266,11 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
         if progress_thumb {
             // It sticks out above the bar, over now playing (a higher layer than the bar), so
             // it goes on a layer above both and outside the bar's clip, still under menus.
-            let over = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Middle, ui.scope_id().with("seek-knob")));
+            let over = if inline.is_some() {
+                ui.painter().clone()
+            } else {
+                ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Middle, ui.scope_id().with("seek-knob")))
+            };
             let k = if always { 1.0 } else { h };
             let knob = pos2(filled.right(), line.center().y);
             // A knob colour of the theme's own is for a dark bar: on a light one the knob is
@@ -2340,7 +2356,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     // progress line still shows it on hover). The title shortens to keep clear on the left.
     let time_c = [theme::with_alpha(theme::text_dim(), chrome.time_alpha), theme::text()];
     let time_galley = |pos: f32, left: bool| widgets::time_galley(ui, &super::fmt_running(pos, total, left), theme::weighted(chrome.time_weight, 13.0), time_c[0]);
-    let time_g = (total > 0.0).then(|| time_galley(pos, app.time_left));
+    let time_g = (total > 0.0 && inline.is_none()).then(|| time_galley(pos, app.time_left));
     // Room for the widest it gets, all the time left from the start, so neither a click on
     // the time nor its counting down folds it away or moves it.
     let time_w = time_g.as_ref().map_or(0.0, |_| time_galley(0.0, true).size().x);
@@ -2424,7 +2440,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     let (art_x, song_x, middle_room, song_end) = place(if album_fits { album_text } else { plain_text }, fold);
     let (tight, compact_vol, time_fits) = room_at(song_end);
     let half = transport_half(tight, fold, spread);
-    let mid = transport_at(fold).2;
+    let mid = inline.map_or_else(|| transport_at(fold).2, |(x, _)| x);
     let show_time = time_fits && !time_under && chrome.time_at != crate::preset::TimeAt::AboveProgress;
     // In a narrow window the thumbs-down folds into the song's menu (Dislike is there too)
     // rather than leave the title a few points: it was cut to "…" at the smallest size. Only
@@ -2895,7 +2911,14 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     if mresp.clicked() {
         super::mini::toggle_mute(app, ui);
     }
-    if let Some(g) = time_g.filter(|_| show_time) {
+    if let Some((_, seek)) = inline {
+        let elapsed = widgets::time_galley(ui, &fmt_time(pos as u32), theme::regular(13.0), time_c[0]);
+        let at = pos2(seek.left() - 12.0 - elapsed.size().x, cy - elapsed.size().y / 2.0);
+        ui.painter().galley(at, elapsed, time_c[0]);
+        let end = widgets::time_galley(ui, &super::fmt_end(pos, total, app.time_left), theme::regular(13.0), time_c[0]);
+        let at = pos2(seek.right() + 10.0, cy - end.size().y / 2.0);
+        widgets::time_toggle(ui, Rect::from_min_size(at, end.size()), at, end, time_c, &mut app.time_left);
+    } else if let Some(g) = time_g.filter(|_| show_time) {
         let gap = if compact_vol { 4.0 } else { 10.0 };
         let right = vi.left() - gap;
         let at = pos2(right - g.size().x, cy - g.size().y / 2.0);

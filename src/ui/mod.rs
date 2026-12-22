@@ -17,6 +17,7 @@ mod related;
 mod suggested;
 mod theme_store;
 mod dev;
+mod glass_bar;
 mod dialogs;
 mod find;
 mod hotkeys;
