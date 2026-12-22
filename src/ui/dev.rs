@@ -132,11 +132,54 @@ pub(super) fn dev_screenshot(ctx: &egui::Context, now: f64) {
     }
 }
 
+// Route smoke tests use a signed-out profile, preserving the queue as a user
+// moves between pages. Dynamic IDs come from that test session's public feed.
+fn probe_page(app: &App, route: &str) -> Option<super::Page> {
+    use super::Page;
+    use crate::model::{ShelfKind, Target};
+    match route {
+        "settings" => Some(Page::Settings),
+        "jam" => Some(Page::Jam),
+        "transfer" => Some(Page::Transfer),
+        "search" => Some(Page::Search("piano".into())),
+        "new-releases" => Some(Page::NewReleases),
+        "mood" => app.explore.as_ref()?.moods.iter().find_map(|g| g.moods.first().map(|m| Page::Mood(m.params.clone()))),
+        "album" | "playlist" | "artist" => app.home.as_ref()?.shelves.iter().find_map(|s| match &s.kind {
+            ShelfKind::Cards(cards) => cards.iter().find_map(|c| match (&c.target, route) {
+                (Target::Album(id), "album") => Some(Page::Album(id.clone())),
+                (Target::Playlist(id), "playlist") => Some(Page::Playlist(id.clone())),
+                (Target::Artist(id), "artist") => Some(Page::Artist(id.clone())),
+                _ => None,
+            }),
+            ShelfKind::Songs { tracks, .. } if route == "artist" => tracks.iter().find_map(|t|t.first_artist_id().map(|id| Page::Artist(id.into()))),
+            _ => None,
+        }),
+        _ => super::START_PAGES.into_iter().find(|(k, _)| *k == route).map(|(_, p)| p),
+    }
+}
+
+fn probe_route(app: &App) -> &'static str {
+    use super::Page;
+    if app.settings_open {return "settings";}
+    match app.page {
+        Page::Settings => "settings",
+        Page::Transfer => "transfer",
+        Page::Jam => "jam",
+        Page::NewReleases => "new-releases",
+        Page::Search(_) => "search",
+        Page::Artist(_) => "artist",
+        Page::Album(_) => "album",
+        Page::Playlist(_) => "playlist",
+        Page::Mood(_) => "mood",
+        _ => super::START_PAGES.into_iter().find(|(_, p)| *p == app.page).map_or("", |(k, _)| k),
+    }
+}
+
 /// Dev hook: `YTM_SCRIPT="<secs>:<step>;…"` drives a test window that has no mouse or
 /// keyboard, with seconds from the first frame. Steps: `m:x,y` moves the pointer, `c:x,y` clicks,
-/// `minimize` and `restore` change window state,
+/// Window state uses minimize and restore. The signed-out probe also accepts visit:route.
 /// `d:x,y` and `u:x,y` press and let go there (a drag, with moves between), `md:x,y` and `mu:x,y` the same with the middle button, `r:w,h` resizes, `t:text` types, `k:esc` presses Esc (`k:f` F, `k:enter` Enter, `k:ArrowLeft` ←, and so on), `a:1` holds Alt down until `a:0`, `w:n` scrolls n lines (down), `f:n` flicks a touchpad n pixels (down) over 0.1 s, as Wayland sends it, `s:name` saves `<YTM_SCRIPT_DIR>/name.png`, `q` quits.
-pub(super) fn dev_script(ctx: &egui::Context, raw: &mut egui::RawInput) {
+pub(super) fn dev_script(app: &mut App, ctx: &egui::Context, raw: &mut egui::RawInput) {
     use std::sync::OnceLock;
     use std::time::Instant;
     enum Step {
@@ -149,6 +192,8 @@ pub(super) fn dev_script(ctx: &egui::Context, raw: &mut egui::RawInput) {
         Alt(bool),
         Wheel(f32),
         Swipe(egui::TouchPhase, f32),
+        Close,
+        Visit(&'static str),
         Shot(&'static str),
         Quit,
     }
@@ -185,6 +230,8 @@ pub(super) fn dev_script(ctx: &egui::Context, raw: &mut egui::RawInput) {
                     steps.extend((1..6).map(|i| (at + 0.02 * f64::from(i), Step::Swipe(egui::TouchPhase::Move, n / 6.0))));
                     steps.push((at + 0.11, Step::Swipe(egui::TouchPhase::End, 0.0)));
                 }
+                ("close", _) => steps.push((at, Step::Close)),
+                ("visit", _) => steps.push((at, Step::Visit(value))),
                 ("s", _) => steps.push((at, Step::Shot(value))),
                 ("q", _) => steps.push((at, Step::Quit)),
                 _ => log::warn!("YTM_SCRIPT: can't read {step}"),
@@ -217,7 +264,58 @@ pub(super) fn dev_script(ctx: &egui::Context, raw: &mut egui::RawInput) {
                 // As a real Alt comes: a key held down too.
                 raw.events.push(egui::Event::Key { key: egui::Key::AltLeft, physical_key: None, pressed: *down, repeat: false, modifiers: if *down { egui::Modifiers::ALT } else { egui::Modifiers::NONE } });
             }
+            Step::Close => app.quit(ctx),
+            Step::Visit(route) => {
+                if dev_var("YTM_BACKGROUND").is_some() && dev_var("YTM_PROBE_RUBIOH").is_some() && !app.logged_in {
+                    if let Some(page) = probe_page(app, route) {
+                        app.go(page);
+                    } else {
+                        log::warn!("window-probe missing route {route}");
+                    }
+                }
+            }
             Step::Shot(name) => {
+                if dev_var("YTM_BACKGROUND").is_some() && dev_var("YTM_PROBE_RUBIOH").is_some() {
+                    // Record the app state at capture without track IDs, song names or search terms.
+                    let state = serde_json::json!({
+                        "shot": name,
+                        "index": app.queue.index,
+                        "route": probe_route(app),
+                        "loading": app.loading,
+                        "failed": app.load_failed,
+                        "offline": app.offline,
+                        "queue_len": app.queue.entries.len(),
+                        "overlay": app.panels.floating,
+                        "queue_tab": app.np_tab == super::NpTab::UpNext,
+                        "art_tab": app.np_tab == super::NpTab::Art,
+                        "playing": app.playing(),
+                        "progress": app.audio.status.position_smooth().as_secs_f64(),
+                        "repeat": app.queue.repeat as u8,
+                        "shuffle": app.queue.shuffled(),
+                        "volume": app.audio.volume(),
+                        "panel": app.side_panel().key(),
+                        "lyrics": app.lyrics_on_screen(),
+                        "timing": app.lyric_choice().map(|l|format!("{:?}", l.sync)),
+                        "mini": app.mini.busy(),
+                        "expanded": app.np_open,
+                        "fullscreen": app.fullscreen,
+                        "scroll": app.page_scrolled,
+                        "search": matches!(app.page, super::Page::Search(_)),
+                        "home": app.page == super::Page::Home,
+                        "settings": app.settings_open,
+                        "immersive": app.immersive(),
+                        "adaptive": app.adaptive_glass,
+                        "custom": app.panels.enabled,
+                        "tint": app.cover_tint,
+                        "dock": app.panels.dock.key(),
+                        "calm": app.calm_browse(ctx),
+                        "more_home": app.home.as_ref().is_some_and(|h|h.loading_more.is_some()),
+                        "art": app.art_key.as_deref() == app.current_id() && !app.art_uncovered,
+                        "width": ctx.content_rect().width(),
+                        "height": ctx.content_rect().height()
+                    });
+                    log::info!("window-probe {state}");
+                }
                 let path = std::path::Path::new(dev_var("YTM_SCRIPT_DIR").unwrap_or(".")).join(shot_file(name));
                 ctx.request_screenshot(move |img| {
                     let [w, h] = img.size;

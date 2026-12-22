@@ -474,18 +474,23 @@ fn recent(db: &Connection, account: &str) -> rusqlite::Result<Vec<crate::model::
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
         let len = row.get::<_, Option<i64>>(5)?.and_then(|ms| u64::try_from(ms).ok());
-        if !counts(row.get::<_, i64>(6)?.max(0) as u64, len) || tracks.iter().any(|t| t.id == id) { continue; }
-        let artists = links.query_map([&id], |r| Ok(Link { id: r.get(0)?, name: r.get(1)? }))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if !counts(row.get::<_, i64>(6)?.max(0) as u64, len) || tracks.iter().any(|t| t.id == id) {
+            continue;
+        }
+        let artists = links.query_map([&id], |r| Ok(Link { id: r.get(0)?, name: r.get(1)? }))?.collect::<rusqlite::Result<Vec<_>>>()?;
         let album_id = row.get(2)?;
         tracks.push(Track {
-            id, title: row.get(1)?, artists,
+            id,
+            title: row.get(1)?,
+            artists,
             album: row.get::<_, Option<String>>(3)?.map(|name| Link { name, id: album_id }),
             thumbs: row.get::<_, Option<String>>(4)?.map(|url| Thumb { url, width: 256, height: 256 }).into_iter().collect(),
-            duration: len.map(|ms| (ms/1000) as u32),
+            duration: len.map(|ms| (ms / 1000) as u32),
             ..Track::default()
         });
-        if tracks.len() == 20 { break; }
+        if tracks.len() == 20 {
+            break;
+        }
     }
     Ok(tracks)
 }
@@ -714,7 +719,10 @@ mod tests {
             ("a-primary", "old", 20_000),
             ("a-primary", "new", 150_000),
             ("a-primary", "skipped", 900),
-        ].into_iter().enumerate() {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let play = begin(&mut db, &song(id), Some(account), None, i as u64).unwrap();
             finish(&db, play, duration, End::Changed).unwrap();
         }

@@ -1044,6 +1044,8 @@ pub struct App {
     queue_open: bool,
     panels: rubioh::Panels,
     adaptive_glass: bool,
+    immersive_player: bool,
+    quiet_motion: bool,
     cover_tint: f32,
     discover: discover::Discover,
     /// The side Up next's width, as its left edge was last dragged to.
@@ -1752,8 +1754,10 @@ impl App {
             related: Default::default(),
             queue_open: get("queue_open").is_some_and(|v| v == "1"),
             discover: discover::Discover::default(),
-            adaptive_glass: dev_var("YTM_RUBIOH_GLASS").map_or_else(|| get("rubioh_adaptive").is_some_and(|s|s=="1"), |m|m=="adaptive"),
-            cover_tint: get("rubioh_tint").and_then(|s|s.parse::<f32>().ok()).filter(|f| f.is_finite()).unwrap_or(1.0).clamp(0.0,1.0),
+            immersive_player: get("rubioh_immersive").is_some_and(|s| s == "1"),
+            quiet_motion: get("rubioh_quiet").is_some_and(|s| s == "1"),
+            adaptive_glass: dev_var("YTM_RUBIOH_GLASS").map_or_else(|| get("rubioh_adaptive").is_some_and(|s| s == "1"), |m| m == "adaptive"),
+            cover_tint: get("rubioh_tint").and_then(|s| s.parse::<f32>().ok()).filter(|f| f.is_finite()).unwrap_or(1.0).clamp(0.0, 1.0),
             panels: rubioh::Panels::new(get("rubioh_panel").as_deref()),
             suggested: Default::default(),
             playlist_suggestions: get("playlist_suggestions").is_none_or(|v| v == "1"),
@@ -1912,6 +1916,8 @@ impl App {
         // menu and the library replace them when they arrive.
         if app.logged_in
             && let Some(c) = get("account_cache").and_then(|j| serde_json::from_str::<AccountCache>(&j).ok())
+            && c.account.is_some()
+            && c.account == app.backend.history_account()
         {
             app.account_name = c.name;
             app.account_avatar = c.avatar;
@@ -2252,6 +2258,7 @@ impl App {
             AccentSource::Custom(c) => c,
             AccentSource::System => theme::system_accent().unwrap_or_else(|| self.look().accent(self.cover_accent())),
             AccentSource::File => (self.file_theme().accent).or_else(|| theme::file_accent(&self.accent_file())).unwrap_or_else(|| self.look().accent(self.cover_accent())),
+            AccentSource::Theme if self.panels.enabled && self.art_uncovered => Color32::from_rgb(181, 190, 210),
             AccentSource::Theme => self.look().accent(self.cover_accent()),
         }
     }
@@ -2804,7 +2811,7 @@ impl eframe::App for App {
             }
         } else if np_transition {
             pace::repaint_after(ctx, Duration::from_millis(33));
-        } else if playing && !self.np_open && !self.mini.busy() && !widgets::equalizer_shown(ctx) && !shell::browse_moves(self) {
+        } else if playing && (self.calm_browse(ctx) || (!self.np_open && !self.mini.busy() && !widgets::equalizer_shown(ctx) && !shell::browse_moves(self))) {
             // Browsing with nothing moving but the progress line and the time: the line
             // moves a few pixels a second, about one a frame at 10 fps.
             pace::repaint_after(ctx, Duration::from_millis(100));
@@ -3106,7 +3113,7 @@ impl eframe::App for App {
                 side_foot = Some(side.response.rect.with_min_y(screen.bottom() - self.bar_height()));
             }
             let q = theme::anim_bool(&ctx, "queue-drawer", self.drawer_open() && !self.np_open, 0.25).min(1.0);
-            let float = if self.panels.enabled {self.panels.floating} else {screen.width() < 1000.0};
+            let float = if self.panels.enabled { self.panels.floating } else { screen.width() < 1000.0 };
             if q > 0.01 && float {
                 // No room to give it without crushing the page: it floats over that instead,
                 // no wider than its default, since it has no edge to drag narrower here.
@@ -3116,7 +3123,7 @@ impl eframe::App for App {
                 egui::Area::new(queue_float_layer().id).order(egui::Order::Middle).fixed_pos(r.min).show(&ctx, |ui| {
                     ui.allocate_rect(r, egui::Sense::click_and_drag());
                     if self.panels.enabled {
-                        rubioh::surface(self,ui,r.shrink(5.0),true);
+                        rubioh::surface(self, ui, r.shrink(5.0), true);
                     } else {
                         ui.painter().rect_filled(r, 0.0, theme::panel(0.94));
                     }
@@ -3128,7 +3135,7 @@ impl eframe::App for App {
                 });
             } else if q > 0.01 {
                 // As wide as it was dragged, leaving the page room beside it.
-                let room = screen.width() - side_w - if self.panels.enabled && screen.width() >= 900.0 {500.0} else {shell::QUEUE_PAGE_MIN};
+                let room = screen.width() - side_w - if self.panels.enabled && screen.width() >= 900.0 { 500.0 } else { shell::QUEUE_PAGE_MIN };
                 let w = shell::queue_w(self, room);
                 let panel = egui::Panel::right("queue").resizable(false)
                     .exact_size(w * q)
@@ -3265,7 +3272,7 @@ impl eframe::App for App {
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         self.zoom = ctx.zoom_factor();
-        dev::dev_script(ctx, raw);
+        dev::dev_script(self, ctx, raw);
         if self.focus_mini_active
             && raw.events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: true, .. }))
         {
@@ -3394,6 +3401,7 @@ impl App {
         storage.set_string("shuffle_unplayed_albums", b(self.shuffle_unplayed_albums));
         storage.set_string("jam_name", self.jam.name.clone());
         let cache = self.logged_in.then(|| AccountCache {
+            account: self.backend.history_account(),
             name: self.account_name.clone(),
             avatar: self.account_avatar.clone(),
             playlists: self.library.as_ref().map(|l| l.playlists.clone()).or_else(|| self.sidebar_cache.clone()).unwrap_or_default(),
@@ -3511,6 +3519,8 @@ impl App {
         storage.set_string("anim_bg", b(self.anim_bg));
         // The drawer comes back the way the app was left, like its width does.
         storage.set_string("queue_open", b(self.queue_open));
+        storage.set_string("rubioh_immersive", b(self.immersive_player));
+        storage.set_string("rubioh_quiet", b(self.quiet_motion));
         storage.set_string("rubioh_adaptive", b(self.adaptive_glass));
         storage.set_string("rubioh_tint", format!("{:.2}", self.cover_tint));
         storage.set_string("rubioh_panel", self.panels.dock.key().to_owned());
@@ -3676,6 +3686,8 @@ const HOME_CACHE: &str = "home.json";
 /// What the sidebar and the account button show, kept for the next launch.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct AccountCache {
+    #[serde(default)]
+    account: Option<String>,
     name: Option<String>,
     avatar: Option<String>,
     playlists: Vec<Card>,
@@ -3945,7 +3957,9 @@ mod art_handover_tests {
 /// package or a Flatpak (which only say a new version is out): updates only apply there.
 /// It can't change while running, and the check touches the disk, so it runs once.
 fn updatable() -> bool {
-    if crate::preset::rubioh::enabled() { return false; }
+    if crate::preset::rubioh::enabled() {
+        return false;
+    }
     static UPDATABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *UPDATABLE.get_or_init(|| crate::update::installed() || crate::update::portable_dir().is_some() || crate::update::packaged())
 }

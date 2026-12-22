@@ -172,8 +172,8 @@ fn main() -> eframe::Result {
     let background = std::env::var_os("YTM_BACKGROUND").is_some();
     ui::init_titlebar(&data_dir());
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("Aeri")
-        .with_app_id("ytm-rs")
+        .with_title(if preset::rubioh::enabled() { "" } else { "Aeri" })
+        .with_app_id(if preset::rubioh::enabled() { "com.rubioh.ytmusic" } else { "ytm-rs" })
         .with_inner_size(DEFAULT_SIZE)
         .with_min_inner_size(MIN_SIZE)
         // Windows, and Linux where the desktop draws none: the app draws its own title

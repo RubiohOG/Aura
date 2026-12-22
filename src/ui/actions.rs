@@ -921,7 +921,7 @@ impl App {
         }
         if self.panels.enabled && !self.np_open {
             use super::rubioh::Panel;
-            self.panels.set(if self.side_panel()==Panel::Lyrics {Panel::Queue} else {Panel::Lyrics});
+            self.panels.set(if self.side_panel() == Panel::Lyrics { Panel::Queue } else { Panel::Lyrics });
             return;
         }
         // Not on for a song without lyrics: now playing shows its artwork instead.
@@ -961,16 +961,22 @@ impl App {
 
     /// In now playing the queue is its Up next panel; elsewhere, the side panel.
     pub(super) fn queue_shown(&self) -> bool {
-        if self.np_open { self.np_tab == NpTab::UpNext } else if self.panels.enabled {self.side_panel()==super::rubioh::Panel::Queue} else { self.queue_open }
+        if self.np_open {
+            self.np_tab == NpTab::UpNext
+        } else if self.panels.enabled {
+            self.side_panel() == super::rubioh::Panel::Queue
+        } else {
+            self.queue_open
+        }
     }
 
     pub(super) fn toggle_queue(&mut self) {
         if self.panels.enabled {
             use super::rubioh::Panel;
             if self.np_open {
-                self.np_tab = queue_toggled(true,self.np_tab,false).0;
+                self.np_tab = queue_toggled(true, self.np_tab, false).0;
             } else {
-                self.panels.set(if self.queue_shown(){ Panel::Closed }else{ Panel::Queue });
+                self.panels.set(if self.queue_shown() { Panel::Closed } else { Panel::Queue });
             }
         } else {
             (self.np_tab, self.queue_open) = queue_toggled(self.np_open, self.np_tab, self.queue_open);

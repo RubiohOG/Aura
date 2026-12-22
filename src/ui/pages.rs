@@ -731,6 +731,7 @@ fn home(app: &mut App, ui: &mut Ui, now: f64) {
     }
     if let Some(t) = hide_title {
         app.hidden_home.push(t);
+        app.discover.invalidate();
     }
     let loading_more = h.loading_more.is_some();
     if let Some(seed) = more_picks
@@ -2255,7 +2256,9 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                 }
                 if !songs.is_empty() {
                     select_pill(ui, &mut app.selection, &app.page);
-                    if !separate { find_box_right(ui, &mut app.find, &mut app.selection, &app.page, songs); }
+                    if !separate {
+                        find_box_right(ui, &mut app.find, &mut app.selection, &app.page, songs);
+                    }
                 }
             });
             if separate && !songs.is_empty() {
@@ -2319,7 +2322,9 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                         app.actions.push(Action::Shuffle(liked.clone()));
                     }
                     select_pill(ui, &mut app.selection, &app.page);
-                    if !separate { find_box_right(ui, &mut app.find, &mut app.selection, &app.page, liked); }
+                    if !separate {
+                        find_box_right(ui, &mut app.find, &mut app.selection, &app.page, liked);
+                    }
                 });
                 if separate {
                     ui.horizontal(|ui| find_box_right(ui, &mut app.find, &mut app.selection, &app.page, liked));
@@ -4143,6 +4148,14 @@ fn settings_appearance(app: &mut App, ui: &mut Ui) {
                 toggle(ui, &mut app.adaptive_glass, tr!("rubioh-glass"));
             });
             divider(ui);
+            setting_row(ui, tr!("rubioh-immersive"), Some(tr!("rubioh-immersive-desc")), |ui| {
+                toggle(ui, &mut app.immersive_player, tr!("rubioh-immersive"));
+            });
+            divider(ui);
+            setting_row(ui, tr!("rubioh-quiet"), Some(tr!("rubioh-quiet-desc")), |ui| {
+                toggle(ui, &mut app.quiet_motion, tr!("rubioh-quiet"));
+            });
+            divider(ui);
             setting_row(ui, tr!("rubioh-tint"), Some(tr!("rubioh-tint-desc")), |ui| {
                 percent_stepper(ui, &mut app.cover_tint, (0.0, 1.0, 0.1), tr!("rubioh-more-color"), tr!("rubioh-less-color"));
             });
@@ -4472,6 +4485,7 @@ fn settings_home(app: &mut App, ui: &mut Ui) {
         }
         if let Some(i) = show {
             // Both names of Listen again go, or the one left would keep it hidden.
+            app.discover.invalidate();
             let title = app.hidden_home.remove(i);
             app.hidden_home.retain(|t| !same_home_section(t, &title));
         }
@@ -4649,6 +4663,12 @@ fn settings_mini(app: &mut App, ui: &mut Ui) {
         tr!("settings-pill-mini-player-desc-needs-opengl")
     };
     settings_section(ui, tr!("settings-mini-player"), None, None, |ui| {
+        if app.immersive() {
+            setting_row(ui, tr!("rubioh-mini-lines"), Some(tr!("rubioh-mini-lines-desc")), |ui| {
+                toggle(ui, &mut app.mini.lyrics, tr!("rubioh-mini-lines"));
+            });
+            divider(ui);
+        }
         setting_row(ui, tr!("settings-auto-mini-player"), Some(tr!("settings-auto-mini-player-desc")), |ui| {
             toggle(ui, &mut app.auto_mini_on_focus_loss, tr!("settings-auto-mini-player"));
         });

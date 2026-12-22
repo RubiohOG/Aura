@@ -49,11 +49,7 @@ pub(super) fn configure(look: &mut Preset) {
         a.chip_look.fill = Some(0.07);
         a.chip_look.border = 0.06;
     }
-    let Some(mode) = std::env::var("YTM_RUBIOH_GLASS")
-        .ok()
-        .and_then(|v| parse(&v))
-        .or_else(|| enabled().then_some(Mode::Tint))
-    else {
+    let Some(mode) = std::env::var("YTM_RUBIOH_GLASS").ok().and_then(|v| parse(&v)).or_else(|| enabled().then_some(Mode::Tint)) else {
         return;
     };
     log::info!("playback bar experiment: {mode:?}");

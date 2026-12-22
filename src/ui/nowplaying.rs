@@ -44,7 +44,8 @@ pub fn overlay(app: &mut App, ctx: &egui::Context, now: f64) {
     // and around a floating bar it shows the whole way.
     let sheet = screen.translate(vec2(0.0, screen.height() * (1.0 - t)));
     // Its content, where it sits once the sheet is up: above the bar, moving with the sheet.
-    let content_h = if app.fullscreen { screen.height() } else { screen.height() - app.bar_height() };
+    let immersive = app.fullscreen && app.immersive() && app.shown_video().is_none() && screen.height() >= 560.0;
+    let content_h = if app.fullscreen && !immersive { screen.height() } else { screen.height() - app.bar_height() };
     let rect = Rect::from_min_size(sheet.min, vec2(sheet.width(), content_h));
     let look = app.look();
     let video_only = app.fullscreen && app.video_full;
@@ -91,7 +92,10 @@ pub fn overlay(app: &mut App, ctx: &egui::Context, now: f64) {
             let behind = behind_panel(app, ui.ctx(), area, now);
             backdrop(app, ui, sheet, shown, now, behind);
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
-            body(app, &mut child, now);
+            if immersive {
+                ui.painter().rect_filled(sheet, 0.0, Color32::from_rgba_unmultiplied(6, 8, 15, 108));
+            }
+            body(app, &mut child, now, immersive);
             // A finger swiping down it closes it, as on the bar; not one dragging the
             // lyrics, the seek line or the window. After `body`, so those drags are known.
             if t >= 1.0 {
@@ -335,7 +339,7 @@ fn paint_fullbleed(ui: &Ui, area: Rect, song: &crate::model::Track, tint: Color3
     ui.painter().add(mesh);
 }
 
-fn body(app: &mut App, ui: &mut Ui, now: f64) {
+fn body(app: &mut App, ui: &mut Ui, now: f64, immersive: bool) {
     let Some(track) = app.current().cloned() else { return };
     let look = app.look();
     let area = ui.max_rect();
@@ -347,13 +351,16 @@ fn body(app: &mut App, ui: &mut Ui, now: f64) {
     let video_lyrics = video_mode && look.now_playing.video_lyrics && !app.no_lyrics() && wide;
     let no_lyrics = app.no_lyrics() || (video_mode && !video_lyrics);
     // In some themes full screen's header leaves until the pointer moves. It comes back at once, and for the keyboard too.
-    let hide = look.now_playing.header_autohide && app.fullscreen;
+    let hide = immersive || (look.now_playing.header_autohide && app.fullscreen);
     let moved_id = egui::Id::unique("np-pointer-moved");
     if hide {
-        let moving = ui.input(|i| i.pointer.delta() != Vec2::ZERO || !i.events.is_empty());
-        if moving {
+        let moving = ui.input(|i| i.pointer.delta() != Vec2::ZERO || !i.events.is_empty() || i.pointer.any_down());
+        let busy = immersive && (app.seek_drag.is_some() || egui::Popup::is_any_open(ui.ctx()) || ui.memory(|m| m.focused().is_some()));
+        if moving || busy || ui.ctx().data(|d| d.get_temp::<f64>(moved_id)).is_none() {
             ui.ctx().data_mut(|d| d.insert_temp(moved_id, now));
         }
+    } else {
+        ui.ctx().data_mut(|d| d.remove::<f64>(moved_id));
     }
     let quiet = hide && now - ui.ctx().data(|d| d.get_temp::<f64>(moved_id)).unwrap_or(now) > 2.5;
     let shown_header = theme::anim_bool(ui.ctx(), "np-header-shown", !quiet, 0.3);
@@ -361,7 +368,7 @@ fn body(app: &mut App, ui: &mut Ui, now: f64) {
     if hide && !quiet {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
     }
-    if app.fullscreen && look.now_playing.fullscreen_progress_px > 0.0 {
+    if app.fullscreen && !immersive && look.now_playing.fullscreen_progress_px > 0.0 {
         fullscreen_progress(app, ui, ui.ctx().content_rect(), look.now_playing.fullscreen_progress_px);
     }
     np_content(app, ui, content, &track, video.as_ref(), video_lyrics, no_lyrics, now);
@@ -403,6 +410,19 @@ fn body(app: &mut App, ui: &mut Ui, now: f64) {
     if switch && clears_switch(extras, switch_at) {
         song_video_switch(app, ui, header);
     }
+    if immersive && shown_header > 0.01 {
+        let bounds = ui.ctx().content_rect().shrink(16.0);
+        let w = bounds.width().min(1420.0);
+        let h = look.chrome.bar_height;
+        let slot = Rect::from_center_size(pos2(bounds.center().x, bounds.bottom() - h * 0.5), vec2(w, h));
+        let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(slot));
+        bar.set_clip_rect(ui.ctx().content_rect());
+        bar.multiply_opacity(shown_header);
+        if quiet {
+            bar.disable();
+        }
+        super::shell::floating_bar(app, &mut bar, slot, now);
+    }
 }
 
 // Don't open the controls on the way up to Song/Video. Once open, their buttons
@@ -437,7 +457,7 @@ fn classic_header(app: &mut App, ui: &mut Ui, header: Rect, heard: &crate::model
         let (full_w, focused, open) = ui.ctx().data(|d| d.get_temp::<(f32, bool, bool)>(id)).unwrap_or((220.0, false, false));
         // Around the ⋯ button and where they'll show, a little below the header too.
         let near = Rect::from_min_max(pos2(ui.cursor().right() - full_w - 48.0, header.top()), pos2(menu_right + 24.0, header.bottom() + 24.0));
-        let hovered = extras_hovered(ui.input(|i| i.pointer.hover_pos()), near, switch_at, open);
+        let hovered = (app.immersive() && app.fullscreen) || extras_hovered(ui.input(|i| i.pointer.hover_pos()), near, switch_at, open);
         let t = theme::anim_bool(ui.ctx(), "np-header-extras", hovered || focused, 0.2);
         if t <= 0.0 {
             ui.ctx().data_mut(|d| d.insert_temp(id, (full_w, false, false)));
@@ -1468,7 +1488,7 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     if cover.hovered() && on_art {
         app.volume_wheel.pointed(hit, round.then(|| (art.center(), art.width() / 2.0)));
     }
-    if player {
+    if player && !(app.immersive() && app.fullscreen && ui.ctx().content_rect().height() >= 560.0) {
         cover_player(app, ui, track, art, hit, (cr, radius), round, on_art, now);
     }
     // Previous and next on the cover too, for themes that put the transport there. The bar still has them.

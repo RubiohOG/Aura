@@ -28,9 +28,10 @@ fn is_pointer_event(e: &egui::Event) -> bool {
 /// The frame's input as the window sent it, before the wheel over a cover or seek bar is
 /// taken for the volume or the song's place and never reaches egui.
 pub(super) fn note_input(ctx: &egui::Context, events: &[egui::Event]) {
-    if events.iter().any(is_pointer_event) {
-        ctx.data_mut(|d| d.insert_temp(noted_id(), true));
-    }
+    // The mini player returns before the full window's after_frame. Carrying
+    // this flag over would keep its controls up forever after the first move.
+    let moved = events.iter().any(is_pointer_event);
+    ctx.data_mut(|d| d.insert_temp(noted_id(), moved));
 }
 
 /// Whether the mouse moved, clicked or scrolled this frame, or has a button held.
@@ -102,6 +103,15 @@ mod tests {
         assert_eq!(decide(&mut since, true, false, 11.0), Pointer::Wait(STILL_SECS - 1.0));
         assert_eq!(decide(&mut since, true, false, 10.0 + STILL_SECS), Pointer::Hidden);
         assert_eq!(decide(&mut since, true, false, 20.0), Pointer::Hidden);
+    }
+
+    #[test]
+    fn mini_input_expires_even_when_fullscreen_cleanup_is_skipped() {
+        let ctx = egui::Context::default();
+        note_input(&ctx, &[egui::Event::PointerMoved(egui::pos2(14.0, 40.0))]);
+        assert!(stirred(&ctx));
+        note_input(&ctx, &[]);
+        assert!(!stirred(&ctx));
     }
 
     #[test]

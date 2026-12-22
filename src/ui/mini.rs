@@ -565,7 +565,7 @@ pub struct Mini {
     #[cfg(windows)]
     full_ex_style: Option<i32>,
     /// The card's lyrics button is on: its body is the lyrics.
-    lyrics: bool,
+    pub(super) lyrics: bool,
     /// Use Now playing's translations in the pill and card.
     pub translation: bool,
     /// In lyrics mode, the card's top bar and player controls hide until it's pointed at.
@@ -1516,7 +1516,13 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
     if titlebar::drag_strip(ui, r, "mini").double_clicked() {
         app.actions.push(Action::Mini(false));
     }
-    ui.painter().rect_filled(full, 0.0, theme::panel(0.18));
+    if app.immersive() && !theme::light() {
+        ui.painter().rect_filled(full, 0.0, super::rubioh::BASE);
+        ui.painter().add(egui::Shape::Mesh(super::glass_bar::reflection(app, ui, full, 0.0)));
+        ui.painter().rect_stroke(full, 0.0, (1.0, theme::glass(0.15)), egui::StrokeKind::Inside);
+    } else {
+        ui.painter().rect_filled(full, 0.0, theme::panel(0.18));
+    }
 
     let track = app.current().cloned();
     let pad = 12.0;
@@ -1541,7 +1547,21 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
     let btn_id = move |key: &str| scope.with(("mini-btn", key));
     let focused = ctx.memory(|m| m.focused()).is_some_and(|f| ["close", "full", "pin", "up-next"].iter().any(|k| btn_id(k) == f));
     let over = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| r.contains(p));
-    let reveal = theme::anim_bool(&ctx, "mini-btns", over || focused, 0.15);
+    let immersive = app.immersive() && !theme::light();
+    let idle = if immersive {
+        let moving = super::pointer_hide::stirred(&ctx) || ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { .. })));
+        let busy = !app.playing() || ctx.memory(|m| m.focused().is_some()) || app.seek_drag.is_some() || egui::Popup::is_any_open(&ctx);
+        let last = ctx.data_mut(|d| {
+            let at = d.get_temp_mut_or_insert_with(egui::Id::unique("strip-moved"), || now);
+            if moving || busy { *at = now; }
+            *at
+        });
+        !busy && now - last >= super::pointer_hide::STILL_SECS
+    } else {
+        false
+    };
+    let controls = if immersive { theme::anim_bool(&ctx, "strip-controls", !idle, 0.18) } else { 1.0 };
+    let reveal = theme::anim_bool(&ctx, "mini-btns", (over && !idle) || focused, 0.15);
     let count = if own_close_button() { 4.0 } else { 3.0 };
 
     // Title and artists.
@@ -1550,12 +1570,13 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
     let text_w = (x1 - x0).max(20.0);
     let title_w = if cfg!(target_os = "macos") && reveal > 0.0 { text_w - 30.0 * count } else { text_w };
     let (title, artists) = display_text(track.as_ref(), &mut app.mini.artist_buf);
+    let shift = if immersive && !app.mini.lyrics { 19.0 * (1.0 - controls) } else { 0.0 };
     let explicit = track.as_ref().is_some_and(|t| t.explicit);
-    let tr = super::widgets::title_at(ui, pos2(x0, art.top() + 1.0), title, explicit, theme::semibold(14.5), theme::text(), title_w);
+    let tr = super::widgets::title_at(ui, pos2(x0, art.top() + 1.0 + shift), title, explicit, theme::semibold(if immersive {17.0} else {14.5}), theme::text(), title_w);
     if let Some(t) = &track {
         named(ui.interact(tr, ui.scope_id().with("mini-title"), Sense::hover()), &super::widgets::song_name(&t.title, t.explicit)).on_hover_text(&t.title);
     }
-    text_at(ui, pos2(x0, art.top() + 22.0), artists, theme::regular(12.5), theme::text_dim(), text_w);
+    text_at(ui, pos2(x0, art.top() + 22.0 + shift), artists, theme::regular(12.5), theme::text_dim(), text_w);
 
     if !cfg!(target_os = "macos") {
         let backdrop = Rect::from_min_max(pos2(r.right() - 6.0 - 30.0 * count - 2.0, r.top() + 2.0), pos2(r.right() - 2.0, r.top() + 38.0));
@@ -1605,6 +1626,27 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
         app.mini.set_up_next(&ctx, !up_next);
     }
 
+    if controls < 1.0 && app.mini.lyrics && let Some(line) = super::rubioh::strip_line(app) {
+        let mut job = egui::text::LayoutJob::simple(line.to_owned(), theme::semibold(14.5), theme::text().gamma_multiply(1.0 - controls), text_w);
+        job.wrap.max_rows = 2;
+        let galley = ui.fonts_mut(|f| f.layout_job(job));
+        ui.painter().galley(pos2(x0, art.bottom() - 18.0 - galley.size().y / 2.0), galley, theme::text());
+    }
+    if controls > 0.0 {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| {
+            ui.multiply_opacity(controls);
+            if idle { ui.disable(); }
+            strip_transport(app, ui, now, track.as_ref(), art, x0, x1);
+        });
+    }
+    seek_line(app, ui, r, track.as_ref());
+    if app.mini.up_next && full.height() > r.height() {
+        up_next_list(app, ui, Rect::from_min_max(pos2(full.left(), r.bottom()), full.max));
+    }
+}
+
+fn strip_transport(app: &mut App, ui: &mut Ui, now: f64, track: Option<&crate::model::Track>, art: Rect, x0: f32, x1: f32) {
+    let ctx = ui.ctx().clone();
     // One group, centred under the text: like, dislike, previous, play, next, volume.
     let cy = art.bottom() - 17.0;
     let show_dislike = app.rating_settings.player_button;
@@ -1634,7 +1676,7 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
         app.toggle();
     }
 
-    if let Some(t) = &track {
+    if let Some(t) = track {
         // What's heard, like Now playing's menu: a song version standing in for the music video.
         let t = &app.playing_track().cloned().unwrap_or_else(|| t.clone());
         let liked = app.heard_liked();
@@ -1681,10 +1723,6 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
         toggle_mute(app, ui);
     }
 
-    seek_line(app, ui, r, track.as_ref());
-    if app.mini.up_next && full.height() > r.height() {
-        up_next_list(app, ui, Rect::from_min_max(pos2(full.left(), r.bottom()), full.max));
-    }
 }
 
 /// The strip's Up next: the songs after the current one, or the queue from its start when
@@ -1874,6 +1912,11 @@ pub fn pill(app: &mut App, ui: &mut Ui, frame: &eframe::Frame, now: f64) {
                 ui.painter().rect_filled(rect, radius, super::shell::base_color(app).gamma_multiply(1.0 - alpha));
             }
         }
+    }
+    if app.immersive() && !theme::light() {
+        let mut layer = ui.painter().clone();
+        layer.set_opacity(egui::lerp(see_through..=1.0, grow));
+        layer.add(egui::Shape::Mesh(super::glass_bar::reflection(app, ui, rect, radius)));
     }
     let px = 1.0 / ctx.pixels_per_point();
     ui.painter().rect_stroke(rect, radius, egui::Stroke::new(px, theme::glass(0.18)), egui::StrokeKind::Inside);

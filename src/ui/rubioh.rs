@@ -92,6 +92,25 @@ impl Panels {
 }
 
 impl App {
+    pub(super) fn immersive(&self) -> bool {
+        self.immersive_player && crate::preset::rubioh::enabled() && self.look().chrome.bar_experiment.is_some()
+    }
+
+    /// Keep word-synced, video, animated and actively manipulated views at
+    /// their normal cadence. The side panel highlights lines, never syllables.
+    pub(super) fn calm_browse(&self, ctx: &egui::Context) -> bool {
+        self.quiet_motion
+            && self.panels.enabled
+            && !self.np_open
+            && !self.mini.busy()
+            && !self.fullscreen
+            && !super::shell::browse_moves(self)
+            && !self.buffering
+            && self.art_blend >= 1.0
+            && self.seek_drag.is_none()
+            && !ctx.input(|i| i.pointer.any_down() || !i.events.is_empty() || i.smooth_scroll_delta != egui::Vec2::ZERO)
+    }
+
     pub(super) fn side_panel(&self) -> Panel {
         self.panels.shown(self.current().is_some())
     }
@@ -181,7 +200,7 @@ pub(super) fn title(ui: &mut Ui) -> Rect {
 /// Render the current item once above either list. In a short window switch to
 /// a horizontal header to leave room for the list and its existing actions.
 pub(super) fn track_header(app: &mut App, ui: &mut Ui) {
-    let Some(t) = app.current() else { return };
+    let Some(t) = app.queue.current() else { return };
     let w = ui.available_width();
     let h = ui.available_height();
     let compact = h < 535.0 || w < 235.0 || app.queue.sel.on;
@@ -216,17 +235,19 @@ pub(super) fn track_header(app: &mut App, ui: &mut Ui) {
         theme::text(),
         width,
     );
-    widgets::text_at(
+    widgets::linked_text(
         ui,
         origin + vec2(0.0, if compact { 21.0 } else { 26.0 }),
         &t.artist_line(),
+        &t.artists,
         theme::regular(13.0),
         theme::text_dim(),
         width,
+        &mut app.actions,
     );
     let like = Rect::from_center_size(pos2(row.right() - 16.0, origin.y + 20.0), vec2(32.0, 32.0));
     let mut open = false;
-    let liked = app.liked.contains(&t.id);
+    let liked = app.heard_liked();
     let id = ui.scope_id();
     let hit = widgets::named(ui.interact(img, id.with("album"), Sense::click()), crate::tr!("ui-now-playing"))
         .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -251,8 +272,10 @@ pub(super) fn track_header(app: &mut App, ui: &mut Ui) {
         app.accent_color(),
     );
     widgets::focus_ring(ui, &heart, like, 12.0);
-    if heart.clicked() {
-        app.actions.push(Action::Like(t.clone(), !liked));
+    if heart.clicked()
+        && let Some(like) = app.heard_like_action(!liked)
+    {
+        app.actions.push(like);
     }
     if open {
         app.actions.push(Action::OpenNowPlaying(true));
@@ -263,6 +286,17 @@ pub(super) fn track_header(app: &mut App, ui: &mut Ui) {
 fn current_line(lines: &[crate::lyrics::Line], time: f64) -> Option<usize> {
     let end = lines.partition_point(|line| f64::from(line.start) <= time * 1000.0);
     end.checked_sub(1)
+}
+
+/// The strip intentionally displays just the active line. Falling back to
+/// metadata is preferable to showing timestamps from a previous track.
+pub(super) fn strip_line(app: &App) -> Option<&str> {
+    let (id, _) = app.lyrics.as_ref().filter(|(id, _)| Some(id.as_str()) == app.current_id())?;
+    let song = app.lyric_choice().filter(|s| s.sync != Sync::None)?;
+    let offset = app.lyric_prefs.offset(id, song.provider, song.sync == Sync::Word) + app.audio.status.lyric_latency().as_secs_f64();
+    let time = app.audio.status.position_smooth().as_secs_f64() - offset;
+    let line = &song.lines[current_line(&song.lines, time)?];
+    (!line.instrumental && !line.text.is_empty()).then_some(line.text.as_str())
 }
 
 pub(super) fn lyrics(app: &mut App, ui: &mut Ui) {

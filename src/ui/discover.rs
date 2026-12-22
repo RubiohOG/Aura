@@ -190,8 +190,14 @@ fn select(app: &App) -> Selection {
             }
         }
     }
+    // Older local history stores no explicit flag. Suppress it under the
+    // filter, including its effect on artist and release selection.
+    let filtered;
     let recent = if hide && app.discover.fallback {
         &[][..]
+    } else if hide {
+        filtered = app.discover.recent.iter().filter(|t| !t.explicit).cloned().collect::<Vec<_>>();
+        &filtered[..]
     } else {
         &app.discover.recent[..]
     };
@@ -228,7 +234,44 @@ fn select(app: &App) -> Selection {
     }
 }
 
+/// Only for isolated, signed-out reproducibility runs. Reuse the same selection,
+/// row actions and paint paths without requesting real listening history.
+fn prepared(app: &App) -> Option<Selection> {
+    if app.logged_in
+        || super::dev_var("YTM_BACKGROUND").is_none()
+        || super::dev_var("YTM_DATA_DIR").is_none()
+        || crate::backend::reports_plays()
+    {
+        return None;
+    }
+    #[derive(serde::Deserialize)]
+    struct Sample {
+        recent: Vec<Track>,
+        artists: Vec<Card>,
+        albums: Vec<Card>,
+    }
+    let bytes = std::fs::read(app.backend.data_dir().join("discover-fixture.json")).ok()?;
+    let data: Sample = serde_json::from_slice(&bytes).ok()?;
+    let suggestions = data.artists.iter().filter_map(from_card).collect::<Vec<_>>();
+    Some(Selection {
+        artists: pair(&data.recent, &[], &suggestions),
+        history: true,
+        hidden: app.hide_explicit,
+        tracks: unique(&data.recent, app.hide_explicit),
+        albums: data.albums.into_iter().take(6).collect(),
+    })
+}
+
 fn update(app: &mut App, ui: &Ui, now: f64) {
+    if let Some(mode) = super::dev_var("YTM_DISCOVER_FIXTURE").filter(|_| !app.logged_in) {
+        if app.discover.selection.is_none() {
+            app.discover.selection = prepared(app);
+            app.discover.fallback = mode == "local";
+        }
+        if app.discover.selection.is_some() {
+            return;
+        }
+    }
     // Retry an unavailable history only while this page is visible.
     let d = &mut app.discover;
     let interval = if d.fallback { 60.0 } else { 900.0 };

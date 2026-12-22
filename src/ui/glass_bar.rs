@@ -98,8 +98,8 @@ pub(super) fn reflection_colors(app: &App, ui: &Ui) -> [Color32; 2] {
     })
 }
 
-fn reflection(app: &App, ui: &Ui, rect: Rect, radius: f32) -> Arc<egui::Mesh> {
-    let colors = reflection_colors(app,ui);
+pub(super) fn reflection(app: &App, ui: &Ui, rect: Rect, radius: f32) -> Arc<egui::Mesh> {
+    let colors = reflection_colors(app, ui);
     let id = ui.scope_id().with("bar-mesh");
     ui.ctx().data_mut(|d| d.get_temp_mut_or_default::<Highlights>(id).mesh(rect, radius, colors))
 }

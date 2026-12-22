@@ -995,12 +995,10 @@ impl App {
         }
         if self.mini.busy() {
             self.mini.lyrics_on()
+        } else if self.np_open {
+            self.np_tab == super::NpTab::Lyrics || self.shown_video().is_some()
         } else {
-            if self.np_open {
-                self.np_tab == super::NpTab::Lyrics || self.shown_video().is_some()
-            } else {
-                self.panels.enabled && self.side_panel() == super::rubioh::Panel::Lyrics
-            }
+            self.panels.enabled && self.side_panel() == super::rubioh::Panel::Lyrics
         }
     }
 
