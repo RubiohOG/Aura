@@ -193,6 +193,11 @@ if __name__ == "__main__":
     ok = True
     for folder in parser.parse_args().folders:
         issues = audit(folder)
-        print(folder.name, "OK" if not issues else issues)
+        detail = folder / "transport.json"
+        note = ""
+        if detail.is_file():
+            metrics = json.loads(detail.read_text())
+            note = f" ({metrics['playback_interrupted']} playback interruptions in log)"
+        print(folder.name, "OK" + note if not issues else issues)
         ok &= not issues
     raise SystemExit(0 if ok else 1)

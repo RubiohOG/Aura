@@ -163,6 +163,16 @@ def profile(directory, data, mode, page, material):
     return env
 
 
+def transport(trace):
+    # A clock that advances after recovery does not prove uninterrupted playback.
+    # Retain counts, not content IDs, account names or temporary URLs.
+    return {
+        "source_refused": trace.count("refused its stream"),
+        "playback_interrupted": trace.count("playback interrupted at"),
+        "hls_selected": " HLS segments from " in trace,
+    }
+
+
 def run(binary, out, mode, env, script):
     env["YTM_SCRIPT"] = script
     with (out / mode / "app.log").open("w") as log:
@@ -173,6 +183,8 @@ def run(binary, out, mode, env, script):
     if missing:
         raise RuntimeError(f"Missing screenshots {missing}")
     trace = (folder/"engine.log").read_text()
+    if mode in ("stream", "continuity"):
+        (folder / "transport.json").write_text(json.dumps(transport(trace), indent=2))
     if script.startswith(PLAY) and "testtrack00: playing" not in trace:
         raise RuntimeError(f"Verify playback in {folder}")
     state = {s["shot"]: s for s in [json.loads(line.split("window-probe ")[1])
