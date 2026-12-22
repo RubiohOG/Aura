@@ -151,6 +151,6 @@ rubioh-less-color = Decrease cover color
 rubioh-immersive = Immersive player
 rubioh-immersive-desc = Preview a floating bar in full screen and cover colors in the mini player. The bar disappears after a few seconds.
 rubioh-quiet = Reduce playback animations
-rubioh-quiet-desc = Update the playing indicator less often while browsing a still page. Playback and scrolling keep their normal timing.
+rubioh-quiet-desc = Redraw less often on still pages, in the horizontal mini player, and with line-synced lyrics in immersive full screen. Audio and word timing stay the same.
 rubioh-mini-lines = Mini player lyrics
 rubioh-mini-lines-desc = Show the current line when the controls fade out. Songs without synced lyrics keep their title and artist.

@@ -2297,6 +2297,13 @@ pub(super) fn video_frame(app: &mut App, ctx: &egui::Context, track: &crate::mod
 
 // ------------------------------------------------------------------ lyrics
 
+fn lyrics_interval(sync: Sync, reduced: bool, scrolling: bool) -> Duration {
+    // Match the player's normal 30 fps when the text changes line by line.
+    // Word highlighting and manual scrolling keep the usual smooth cadence.
+    let ms = if reduced && sync == Sync::Line && !scrolling { 33 } else { 16 };
+    Duration::from_millis(ms)
+}
+
 fn lyrics_panel(app: &mut App, ui: &mut Ui, rect: Rect, now: f64, centered: bool) {
     // Lent out for the frame rather than cloned (the drawing needs `app` mutably).
     let Some((id, set)) = app.lyrics.take() else {
@@ -2450,8 +2457,10 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
             app.full_rate_frame = true;
             ui.ctx().request_repaint();
         } else {
-            // Smooth, without following a fast monitor: frame rate is the main CPU and GPU cost.
-            super::pace::repaint_after(ui.ctx(), std::time::Duration::from_millis(16));
+            let reduced = app.quiet_motion && fullscreen && app.immersive() && app.shown_video().is_none()
+                && app.seek_drag.is_none() && playing;
+            let gap = lyrics_interval(lyrics.sync, reduced, out.user_scrolling);
+            super::pace::repaint_after(ui.ctx(), gap);
         }
     }
     // The extension's `.autoscroll-resume-button` (YouTube Music's rem is 10 px): a frosted
@@ -2867,6 +2876,15 @@ fn mini_text(ui: &mut Ui, text: &str, on: bool, tip: &str) -> egui::Response {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lower_cadence_only_applies_to_line_timing_without_manual_scroll() {
+        use super::{Sync, lyrics_interval};
+        assert_eq!(lyrics_interval(Sync::Line, true, false).as_millis(), 33);
+        for (sync, reduced, scrolling) in [(Sync::Line, false, false), (Sync::Word, true, false), (Sync::Line, true, true)] {
+            assert_eq!(lyrics_interval(sync, reduced, scrolling).as_millis(), 16);
+        }
+    }
+
     #[test]
     fn hovering_the_switch_does_not_open_the_controls_but_open_tabs_stay_reachable() {
         use egui::{Rect, pos2, vec2};

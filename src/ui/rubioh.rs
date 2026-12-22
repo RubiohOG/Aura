@@ -111,6 +111,20 @@ impl App {
             && !ctx.input(|i| i.pointer.any_down() || !i.events.is_empty() || i.smooth_scroll_delta != egui::Vec2::ZERO)
     }
 
+    /// The horizontal mini player only shows the active line and progress.
+    /// Fades and input still request immediate frames while the strip is in use.
+    pub(super) fn calm_strip(&self, ctx: &egui::Context) -> bool {
+        self.quiet_motion
+            && self.mini.showing()
+            && !super::mini::pill_active()
+            && !super::mini::video_active()
+            && self.immersive()
+            && !self.buffering
+            && self.art_blend >= 1.0
+            && self.seek_drag.is_none()
+            && !ctx.input(|i| i.pointer.any_down() || !i.events.is_empty() || i.smooth_scroll_delta != egui::Vec2::ZERO)
+    }
+
     pub(super) fn side_panel(&self) -> Panel {
         self.panels.shown(self.current().is_some())
     }

@@ -2811,7 +2811,7 @@ impl eframe::App for App {
             }
         } else if np_transition {
             pace::repaint_after(ctx, Duration::from_millis(33));
-        } else if playing && (self.calm_browse(ctx) || (!self.np_open && !self.mini.busy() && !widgets::equalizer_shown(ctx) && !shell::browse_moves(self))) {
+        } else if playing && (self.calm_browse(ctx) || self.calm_strip(ctx) || (!self.np_open && !self.mini.busy() && !widgets::equalizer_shown(ctx) && !shell::browse_moves(self))) {
             // Browsing with nothing moving but the progress line and the time: the line
             // moves a few pixels a second, about one a frame at 10 fps.
             pace::repaint_after(ctx, Duration::from_millis(100));

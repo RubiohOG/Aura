@@ -16,12 +16,12 @@ import check
 
 MODES = ("downloads", "quiet", "closed", "lyrics", "discover-tint", "discover-glass",
          "discover-lyrics", "compact", "compact-lyrics", "full-art", "full-lyrics",
-         "full-queue", "mini", "strip", "covered", "minimized", "hidden")
+         "full-queue", "mini", "strip", "covered", "minimized", "hidden", "full-quiet-lyrics", "strip-quiet")
 
 
 def scenario(out, data, name):
     material = "tint" if name == "discover-tint" else "adaptive"
-    setup = ("sample" if name.startswith("discover") else
+    setup = ("strip" if name == "strip-quiet" else "sample" if name.startswith("discover") else
              "cinema" if name.startswith("full") else name)
     env = check.profile(out, data, setup, "downloads", material)
     script = check.PLAY
@@ -31,7 +31,7 @@ def scenario(out, data, name):
         script += "3.5:c:46,151;"
     if name == "closed":
         script += "4:k:q;"
-    if name == "quiet":
+    if "quiet" in name:
         prefs["rubioh_quiet"] = "1"
     if name.startswith("compact"):
         script += "3.5:r:760,480;"
@@ -45,7 +45,7 @@ def scenario(out, data, name):
             script += "5.5:k:q;"
     elif name.endswith("lyrics"):
         script += "5:k:l;"
-    if name in ("mini", "strip"):
+    if name in ("mini", "strip", "strip-quiet"):
         env["YTM_MINI"] = "5"
     if name == "hidden":
         prefs["autostart"] = "minimized"
@@ -69,14 +69,18 @@ def validate(name, log):
                   for line in log.splitlines() if "window-probe " in line), None)
     if not probe or not probe["playing"] or probe["progress"] < 1:
         raise RuntimeError(f"Playback stalled for {name}")
-    expected = dict(mini=name in ("mini", "strip"), home=name.startswith("discover"),
+    expected = dict(mini=name in ("mini", "strip", "strip-quiet"), home=name.startswith("discover"),
                     fullscreen=name.startswith("full"), adaptive=name != "discover-tint")
-    if name not in ("mini", "strip"):
+    if name not in ("mini", "strip", "strip-quiet"):
         expected["lyrics"] = name.endswith("lyrics")
     if name.startswith("compact"):
         expected["width"] = 760
-    if name == "quiet":
+    if "quiet" in name:
+        expected["reduce_motion"] = True
+    if name in ("quiet", "strip-quiet"):
         expected["calm"] = True
+    if name == "full-quiet-lyrics":
+        expected.update(immersive=True, timing="Line")
     if name == "full-art":
         expected["art_tab"] = True
     if name == "full-queue":

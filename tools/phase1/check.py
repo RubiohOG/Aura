@@ -187,6 +187,7 @@ def main():
     parser.add_argument("binary", type=Path)
     parser.add_argument("out", type=Path)
     parser.add_argument("mode", nargs="+", choices=list(CASES))
+    parser.add_argument("--reduced", action="store_true", help="Enable Reduce playback animations")
     parser.add_argument("--covers", action="store_true", help="Generate cold and warm album fixtures on macOS")
     parser.add_argument("--material", choices=["adaptive", "tint"], default="adaptive")
     parser.add_argument("--script", help="Override the case's input sequence")
@@ -207,6 +208,9 @@ def main():
             data = fixtures(out, server.server_port)
             for mode in args.mode:
                 env = profile(out / mode, data, mode, args.page or ("home" if mode == "home" else "downloads"), args.material)
+                if args.reduced:
+                    prefs = out / mode / "app.ron"
+                    prefs.write_text(json.dumps({**json.loads(prefs.read_text()), "rubioh_quiet": "1"}))
                 binary = args.binary.resolve(strict=True)
                 run(binary, out, mode, env, args.script or CASES[mode])
                 if mode == "persist" and not args.script:
