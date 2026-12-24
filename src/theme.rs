@@ -793,6 +793,30 @@ pub fn on_fill(fill: Color32) -> Color32 {
     if contrast(dark, fill) > contrast(Color32::WHITE, fill) { dark } else { Color32::WHITE }
 }
 
+/// Keep artwork accents that read on the row. The glass behind a dark row
+/// can be brighter than the base color, especially over a full-screen cover.
+pub fn playing_title(accent: Color32, row: Color32, light: bool) -> Color32 {
+    if light {
+        return deepen(accent, row, 4.5);
+    }
+    let backdrop = luminance(row).max(0.065);
+    if luminance(accent) + 0.05 >= 4.5 * (backdrop + 0.05) {
+        accent
+    } else {
+        Color32::from_rgb(250, 249, 255)
+    }
+}
+
+#[test]
+fn playing_title_is_readable_on_blue_glass_and_keeps_bright_accents() {
+    let blue = Color32::from_rgb(73, 72, 220);
+    let glass = Color32::from_rgb(68, 53, 121);
+    let mint = Color32::from_rgb(108, 255, 202);
+    assert!(contrast(playing_title(blue, Color32::BLACK, false), glass) >= 4.5);
+    assert_eq!(playing_title(mint, glass, false), mint);
+    assert!(contrast(playing_title(mint, Color32::WHITE, true), Color32::WHITE) >= 4.5);
+}
+
 /// `c`, with only as much black mixed in as it takes to reach this contrast on a light `bg`.
 pub fn deepen(c: Color32, bg: Color32, ratio: f32) -> Color32 {
     if contrast(c, bg) >= ratio {

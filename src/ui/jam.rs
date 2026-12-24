@@ -1277,9 +1277,14 @@ fn track_banner(app: &App, ui: &mut Ui, track: &Track) {
 fn shared_room(app: &mut App, ui: &mut Ui) {
     let Some(code) = app.jam.conn.as_ref().map(|j| j.code.clone()) else { return };
     let host = app.jam.is_host();
+    let short = onda::short_window(ui);
     let mut end = false;
     ui.horizontal_wrapped(|ui| {
-        onda::title(ui, tr!("nav-listen-together"));
+        if short {
+            onda::heading(ui, tr!("nav-listen-together"));
+        } else {
+            onda::title(ui, tr!("nav-listen-together"));
+        }
         if ui.available_size_before_wrap().x < 370.0 { ui.end_row(); }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true), |ui| {
             let label = if host { tr!("jam-end-button") } else { tr!("jam-leave-button") };
@@ -1301,7 +1306,7 @@ fn shared_room(app: &mut App, ui: &mut Ui) {
             dim(ui, if app.jam.welcomed { tr!("jam-reconnecting") } else { tr!("jam-connecting") });
         });
     }
-    if let Some(track) = app.current() {
+    if !short && let Some(track) = app.current() {
         ui.add_space(14.0);
         track_banner(app, ui, track);
     }
@@ -1322,6 +1327,25 @@ fn shared_room(app: &mut App, ui: &mut Ui) {
                 room_controls(app,ui,host);
             });
         });
+    } else if short {
+        let count = app.jam.members.len();
+        let label = tr!("jam-listening-count", count = count);
+        let id = ui.make_persistent_id("jam-small-members");
+        let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or_default();
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if pill(ui, &label, Some(if open { icon::CHEVRON_DOWN } else { icon::CHEVRON_RIGHT }), false).clicked() {
+                open = !open;
+                ui.data_mut(|d| d.insert_temp(id, open));
+            }
+            let names = app.jam.members.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join("  ·  ");
+            let g = super::widgets::galley(ui, &names, theme::semibold(14.0), theme::text_dim(), ui.available_width());
+            let (r, _) = ui.allocate_exact_size(g.size(), Sense::hover());
+            super::widgets::galley_tipped(ui, r.min, g, theme::text_dim(), &names);
+        });
+        if open { listeners(app, ui); }
+        room_queue(app, ui);
+        room_controls(app, ui, host);
     } else {
         listeners(app,ui);
         room_queue(app,ui);

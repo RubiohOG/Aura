@@ -1396,6 +1396,25 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) -> Rect {
             narrowest = narrowest.min((ui.available_width() - reserve).max(150.0));
             (info, width)
         });
+        let trailing_buttons = |app: &mut App, ui: &mut Ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(super::titlebar::right_gap(ui.ctx(), ui.max_rect(), trailing));
+                if !in_notch {
+                    let (r, resp) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
+                    account_button(app, ui, r, resp, 18.0);
+                    if let Some((info, width)) = badge
+                        && !app.buffering
+                        && app.audio.status.started(app.generation)
+                    {
+                        premium_badge(ui, &info, width, app.accent_color());
+                    }
+                }
+                if app.loading {
+                    ui.add_space(10.0);
+                    widgets::loader(ui);
+                }
+            });
+        };
         let sl = &app.look().app.search_look;
         let (lead, width) = search_box_layout(
             ui.max_rect().x_range(),
@@ -1407,6 +1426,23 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) -> Rect {
         );
         if lead > 0.0 {
             ui.add_space(lead);
+        }
+        // Settings has its own search. Keep the music query and position intact.
+        if app.panels.enabled && app.settings_open {
+            app.search_focused = false;
+            app.search_rect = None;
+            let (r, _) = ui.allocate_exact_size(vec2(width, sl.height.max(30.0)), Sense::hover());
+            super::titlebar::set_search_box(ui.ctx(), r);
+            let at = r.with_max_x(r.right() - 42.0);
+            let mut field = ui.new_child(egui::UiBuilder::new().max_rect(at).layout(egui::Layout::top_down(egui::Align::Min)));
+            super::pages::settings_search(app, &mut field);
+            let mut switch = ui.new_child(egui::UiBuilder::new().max_rect(r.with_min_x(r.right() - 36.0)));
+            if icon_button(&mut switch, icon::MUSIC, 17.0, crate::tr!("nav-search-music"), false).clicked() {
+                app.settings_open = false;
+                app.search_refocus = true;
+            }
+            trailing_buttons(app, ui);
+            return back.rect;
         }
         // Anywhere on the pill focuses the box, not just on the text area inside it.
         let (rect, field) = ui.allocate_exact_size(vec2(width, sl.height.max(30.0)), Sense::click());
@@ -1565,23 +1601,7 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) -> Rect {
             }
         }
 
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add_space(super::titlebar::right_gap(ui.ctx(), ui.max_rect(), trailing));
-            if !in_notch {
-                let (r, resp) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
-                account_button(app, ui, r, resp, 18.0);
-                if let Some((info, width)) = badge
-                    && !app.buffering
-                    && app.audio.status.started(app.generation)
-                {
-                    premium_badge(ui, &info, width, app.accent_color());
-                }
-            }
-            if app.loading {
-                ui.add_space(10.0);
-                widgets::loader(ui);
-            }
-        });
+        trailing_buttons(app, ui);
         back.rect
     }).inner
 }
@@ -2261,6 +2281,11 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     let inline = (chrome.bar_experiment.is_some() && total > 0.0 && total < 3599.5 && !app.tempo_on)
         .then(|| super::glass_bar::inline(full)).flatten();
     let track_rect = inline.map_or(track_rect, |(_, seek)| seek);
+    if cfg!(target_os = "macos") && playing && app.quiet_motion && app.panels.enabled && !app.np_open {
+        let pixels = track_rect.width() * ui.ctx().pixels_per_point();
+        let wait = rubioh::bar_gap(pos, total, pixels, status.speed(), app.time_left);
+        super::pace::repaint_after(ui.ctx(), wait);
+    }
     let time_over = above && look.chrome.time_at == crate::preset::TimeAt::AboveProgress;
     let edge_y = if inline.is_some() { full.center().y - progress_px * 0.5 } else if time_over { track_rect.top() + 24.0 } else if above { track_rect.top() + 7.0 } else if at_bottom { track_rect.bottom() - progress_px } else { track_rect.top() };
     // The bar's clip would cut a target centred on a line along its edge: those grow inward.
@@ -2524,7 +2549,10 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
         (art_x, song_x, middle_room, song_end)
     };
     // With the song on the left, where its title starts.
-    let left_x = track.is_some().then(|| place(plain_text, 0).1);
+    let mut left_x = track.is_some().then(|| place(plain_text, 0).1);
+    if !song_middle && chrome.bar_experiment.is_some() {
+        left_x = left_x.map(|x| reserve_title(row.x_range(), x, speed_w, time_w, disliked, spread));
+    }
     let transport_at = |fold: usize| left_transport(row.x_range(), left_x, right_buttons(fold), time_w, fold, disliked, spread);
     // Room between the repeat button's edge (plus a gap) and the speed/output/lyrics/queue/expand/
     // mini player buttons. The volume with its slider takes 140 px plus the time; the icon alone, 36.
@@ -2709,7 +2737,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
                 let sep = if t.artists.is_empty() { "" } else { " \u{2022} " };
                 let sep_w = ui.painter().layout_no_wrap(sep.to_owned(), byline_font.clone(), byline_color).size().x;
                 let room = x + w - ax - sep_w;
-                if room >= ALBUM_MIN_W {
+                if room >= ALBUM_MIN_W && (fold == 0 || album_text <= w) {
                     ui.painter().text(pos2(ax, cy + 2.0), Align2::LEFT_TOP, sep, byline_font.clone(), byline_color);
                     let (r, elided) = widgets::text_at_elided(ui, pos2(ax + sep_w, cy + 2.0), &album.name, byline_font.clone(), byline_color, room);
                     if let Some(id) = &album.id {
@@ -2758,7 +2786,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
         ui.data_mut(|d| d.insert_temp(row_id, row.clone()));
         let remove = row.filter(|r| app.own_row(r).is_some()).map(widgets::PlaylistRemove::Queued);
         for r in &menu_on {
-            widgets::context_popup(r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| bar_song_menu(app, ui, t, liked, remove.as_ref()));
+            widgets::context_popup(r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| bar_song_menu(app, ui, t, liked, remove.as_ref(), fold));
         }
         // Folded away in a very narrow window: a right click on the song has both.
         if fold < 5 {
@@ -2804,7 +2832,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
             if !chrome.like_on_hover || on_song || ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false)) {
                 let more = widgets::more_button(ui, kr, kid, crate::tr!("ui-song-options")).on_hover_text(crate::tr!("ui-song-options"));
                 // Up from the bar: below it is the window's edge.
-                widgets::menu_popup(&more).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).align(egui::RectAlign::TOP_START).show(|ui| bar_song_menu(app, ui, t, liked, remove.as_ref()));
+                widgets::menu_popup(&more).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).align(egui::RectAlign::TOP_START).show(|ui| bar_song_menu(app, ui, t, liked, remove.as_ref(), fold));
                 let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&more));
                 ui.data_mut(|d| d.insert_temp(open_id, open));
             }
@@ -3046,13 +3074,30 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
 }
 
 /// The playing song's menu in the player bar, with Now playing's sleep timer row too.
-fn bar_song_menu(app: &mut App, ui: &mut Ui, t: &crate::model::Track, liked: bool, remove: Option<&widgets::PlaylistRemove>) {
-    widgets::song_menu(ui, t, None, liked, remove, None, &mut app.actions);
-    // Not in a jam: pausing would pause everyone in it.
-    if !app.jam.active() {
-        widgets::menu_divider(ui);
-        super::nowplaying::sleep_row(app, ui);
-    }
+fn bar_song_menu(app: &mut App, ui: &mut Ui, t: &crate::model::Track, liked: bool, remove: Option<&widgets::PlaylistRemove>, fold: usize) {
+    widgets::song_popup_body(ui, |ui| {
+        if fold > 0 {
+            widgets::menu_submenu(ui, Some(icon::MONITOR_SPEAKER), crate::tr!("settings-output-device"), |ui| {
+                let id = ui.scope_id().with("bar-output-pass");
+                let pass = ui.ctx().cumulative_pass_nr();
+                let opened = ui.data_mut(|d| {
+                    let previous = d.get_temp::<u64>(id);
+                    d.insert_temp(id, pass);
+                    previous.is_none_or(|p| pass > p + 1)
+                });
+                super::pages::play_on_contents(app, ui, opened, 300.0);
+            });
+            if fold >= 2 && widgets::menu_action(ui, Some(icon::PICTURE_IN_PICTURE), crate::tr!("ui-mini-shortcut")) {
+                app.actions.push(Action::Mini(true));
+            }
+            widgets::menu_divider(ui);
+        }
+        widgets::song_actions(ui, t, None, liked, remove, None, &mut app.actions);
+        if !app.jam.active() {
+            widgets::menu_divider(ui);
+            super::nowplaying::sleep_row(app, ui);
+        }
+    });
 }
 
 /// Where Mute keeps the volume to go back to (the player bar's and the mini player's).
@@ -3147,6 +3192,29 @@ fn transport_half(tight: bool, fold: usize, look: [f32; 2]) -> f32 {
 fn transport_mid(row: egui::Rangef, half: f32, right: f32, song_x: Option<f32>, tail: f32) -> f32 {
     let least = song_x.map_or(row.min, |x| x + 10.0 + tail + 32.0) + half;
     row.center().max(least).min(row.max - right - 36.0 - half)
+}
+
+/// Grow the 10 pt minimum used by transport_mid without folding lyrics or
+/// the queue for extra text. Keep the transport stable across track changes.
+fn reserve_title(row: egui::Rangef, x: f32, speed: f32, time_w: f32, disliked: bool, look: [f32; 2]) -> f32 {
+    let (_, half, _, _) = left_transport(row, Some(x), bar_right_buttons(2) + speed, time_w, 2, disliked, look);
+    let available = row.max - bar_right_buttons(2) - speed - 36.0 - half * 2.0 - least_tail(2, disliked) - 32.0 - x;
+    let desired = MIN_TITLE_W + 16.0;
+    x + (available.min(desired) - 10.0).max(0.0)
+}
+
+#[test]
+fn narrow_player_keeps_title_space_lyrics_and_queue() {
+    let look = [1.0, 1.0];
+    for width in 760..=1440 {
+        let row = egui::Rangef::new(34.0, width as f32 - 34.0);
+        let x = 108.0;
+        let song = Some(reserve_title(row, x, 0.0, 54.0, false, look));
+        let fold = song_left_fold(row, song, 0.0, 54.0, false, look);
+        assert!(fold <= 2);
+        let (_, half, mid, _) = left_transport(row, song, bar_right_buttons(fold), 54.0, fold, false, look);
+        assert!(mid - half - 32.0 - least_tail(fold, false) - x >= MIN_TITLE_W);
+    }
 }
 
 /// The song's heart and menu, and its thumbs-down if `dislike`, as wide as they take, `fold`
@@ -3320,7 +3388,9 @@ pub fn queue_drawer(app: &mut App, ui: &mut Ui) {
             });
         });
     });
-    ui.add_space(8.0);
+    if !app.panels.enabled || ui.available_height() > 265.0 {
+        ui.add_space(8.0);
+    }
     queue_list(app, ui, "drawer");
 }
 
@@ -3374,17 +3444,20 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str) {
     if app.jam.is_host() {
         super::jam::order_row(app, ui, q.side_pad);
     }
-    ui.add_space(6.0);
+    if !app.panels.enabled || app.np_open || ui.available_height() > 230.0 {
+        ui.add_space(6.0);
+    }
     // A new current song (or a new queue) brings it back to the top of the list.
     let mut area = egui::ScrollArea::vertical().id_salt(("queue", salt)).auto_shrink(false);
     // A dock and an overlay have separate scroll areas. Each needs its own
     // initial offset even when the song did not change during the resize.
     let shown = ui.scope_id().with(("queue-at", salt));
-    let at = (app.queue.index, app.queue.current().map(|t| t.id.clone()));
-    if ui.data(|d| d.get_temp::<(Option<usize>, Option<String>)>(shown)).as_ref() != Some(&at) {
+    let at = egui::Id::unique((app.queue.index, app.queue.current().map(|t| t.id.as_str())));
+    if ui.data(|d| d.get_temp::<egui::Id>(shown)) != Some(at) {
         ui.data_mut(|d| d.insert_temp(shown, at));
         let upcoming = app.panels.enabled && !app.np_open && app.queue.current().is_some();
-        area = area.vertical_scroll_offset((start + usize::from(upcoming)) as f32 * widgets::row_height(ui));
+        let next = if upcoming { widgets::row_height(ui) + q.current_gap } else { 0.0 };
+        area = area.vertical_scroll_offset(start as f32 * widgets::row_height(ui) + next);
     }
     ui.data_mut(|d| d.insert_temp(egui::Id::unique("in-queue"), differs));
     // A pick made while picking goes on `sel` once the list is done with `app.queue`; the

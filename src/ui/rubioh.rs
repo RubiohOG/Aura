@@ -218,10 +218,12 @@ pub(super) fn track_header(app: &mut App, ui: &mut Ui) {
         widgets::icon_at(ui, r.right_center() - vec2(12.0, 0.0), icon::MUSIC, 18.0, app.accent_color());
         ui.add_space(6.0);
     }
-    let side = if compact { 48.0 } else { (h * 0.405).min(w).min(315.0) };
-    let (row, _) = ui.allocate_exact_size(vec2(w, if compact { 54.0 } else { side + 65.0 }), Sense::hover());
+    let short = h < 385.0;
+    let side = if short { 40.0 } else if compact { 48.0 } else { (h * 0.405).min(w).min(315.0) };
+    let height = if short { side } else if compact { side + 6.0 } else { side + 65.0 };
+    let (row, _) = ui.allocate_exact_size(vec2(w, height), Sense::hover());
     let img = Rect::from_min_size(
-        row.min + if compact { vec2(0.0, 3.0) } else { vec2((w - side) * 0.5, 0.0) },
+        row.min + if compact { vec2(0.0, (height - side) * 0.5) } else { vec2((w - side) * 0.5, 0.0) },
         egui::Vec2::splat(side),
     );
     let radius = if compact { 9.0 } else { 14.0 };
@@ -230,7 +232,7 @@ pub(super) fn track_header(app: &mut App, ui: &mut Ui) {
     ui.painter()
         .rect_stroke(img, radius, (1.0, theme::glass(0.09)), egui::StrokeKind::Inside);
     let origin = if compact {
-        row.min + vec2(59.0, 7.0)
+        row.min + vec2(side + 11.0, (height - 40.0) * 0.5)
     } else {
         row.min + vec2(0.0, side + 11.0)
     };
@@ -289,6 +291,17 @@ pub(super) fn track_header(app: &mut App, ui: &mut Ui) {
         app.actions.push(Action::OpenNowPlaying(true));
     }
     ui.separator();
+}
+
+/// Static browsing only. Never let a slower repaint skip a physical pixel
+/// or the next elapsed second. Short tracks keep the existing 100 ms cadence.
+pub(super) fn bar_gap(pos: f32, total: f32, pixels: f32, speed: f32, remaining: bool) -> std::time::Duration {
+    let pixel = total / (pixels * speed);
+    if !pixel.is_finite() || pixel <= 0.0 || !pos.is_finite() || remaining {
+        return std::time::Duration::from_millis(100);
+    }
+    let clock = (1.0 - pos.fract()) / speed;
+    std::time::Duration::from_secs_f32(pixel.clamp(0.1, 0.2).min(clock.max(0.033)))
 }
 
 fn current_line(lines: &[crate::lyrics::Line], time: f64) -> Option<usize> {
@@ -353,6 +366,9 @@ pub(super) fn lyrics(app: &mut App, ui: &mut Ui) {
     let synced = song.sync != Sync::None;
     let offset = app.lyric_prefs.offset(id, song.provider, song.sync == Sync::Word) + app.audio.status.lyric_latency().as_secs_f64();
     let time = app.audio.status.position_smooth().as_secs_f64() - offset;
+    if synced {
+        wake_for_line(app, ui.ctx(), &song.lines, time);
+    }
     let current = if synced { current_line(&song.lines, time) } else { None };
     let height = ui.available_height();
     let mut seek = None;
@@ -417,6 +433,18 @@ pub(super) fn lyrics(app: &mut App, ui: &mut Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_bar_respects_elapsed_seconds_and_existing_fast_cadence() {
+        let ms = |pos, total, px, speed, left| bar_gap(pos, total, px, speed, left).as_millis();
+        assert_eq!(ms(2.0, 480.0, 400.0, 1.0, false), 200);
+        assert_eq!(ms(2.0, 480.0, 1600.0, 2.0, false), 150);
+        assert_eq!(ms(2.0, 30.0, 1600.0, 1.0, false), 100);
+        assert_eq!(ms(2.875, 480.0, 400.0, 1.0, false), 125);
+        assert_eq!(ms(2.0, 0.0, 400.0, 1.0, false), 100);
+        assert_eq!(ms(2.0, 480.0, 400.0, 1.0, true), 100);
+    }
+
     #[test]
     fn overlay_does_not_change_dock() {
         let mut p = Panels::new(None);

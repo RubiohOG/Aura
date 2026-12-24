@@ -9,8 +9,11 @@ pub(super) const GAP: f32 = 18.0;
 const EXPLORE_ARTISTS: &str = "ex-artists";
 pub(in crate::ui) const GUTTER: f32 = 30.0;
 
-// At minimum window height the player leaves just under 300 points for
-// content. Give the first row that space back as the window gets shorter.
+/// A reduced header leaves room for playable rows above the floating bar.
+pub(in crate::ui) fn short_window(ui: &Ui) -> bool {
+    ui.ctx().content_rect().height() < 630.0
+}
+
 pub(super) fn header_scale(height: f32) -> f32 {
     ((height - 480.0) / 160.0).clamp(0.0, 1.0)
 }
@@ -167,9 +170,25 @@ pub(super) fn artist_header(ui: &mut Ui, artist: &crate::backend::ArtistPage, ac
     let pad = (w * 0.034).clamp(16.0, 36.0);
     let window = ui.ctx().content_rect().height();
     let scale = header_scale(window);
-    let height = egui::lerp(146.0..=(w * 0.222).clamp(222.0, 300.0).max((window * 0.27).min(280.0)), scale);
+    let width = (w - 2.0 * pad) * if artist.banner.is_empty() { 1.0 } else { 0.66 };
+    let mut px = egui::lerp(30.0..=(w * 0.067).clamp(38.0, 74.0), scale);
+    let g = loop {
+        let line = widgets::galley(ui, &artist.name, theme::bold(px), Color32::WHITE, width);
+        if !widgets::is_elided(&line, &artist.name) {
+            break line;
+        }
+        if px <= 37.0 {
+            let size = egui::lerp(23.0..=34.0, scale);
+            break widgets::galley_wrapped(ui, &artist.name, theme::bold(size), Color32::WHITE, width, 2);
+        }
+        px = (px - 8.0).max(37.0);
+    };
+    let separate = g.rows.len() > 1 && scale < 0.65;
+    let height = if separate { 114.0 } else {
+        egui::lerp(146.0..=(w * 0.222).clamp(222.0, 300.0).max((window * 0.27).min(280.0)), scale)
+    };
     let (r, _) = ui.allocate_exact_size(vec2(w, height), Sense::hover());
-    if !ui.is_rect_visible(r) {
+    if !separate && !ui.is_rect_visible(r) {
         return;
     }
     photo(ui, r, &artist.banner, accent, 0.24);
@@ -186,7 +205,7 @@ pub(super) fn artist_header(ui: &mut Ui, artist: &crate::backend::ArtistPage, ac
     .collect::<Vec<_>>()
     .join("  ·  ");
     let inner = r.shrink2(vec2(pad, egui::lerp(12.0..=pad.min(30.0), scale)));
-    let buttons_y = inner.bottom() - 38.0;
+    let buttons_y = if separate { inner.bottom() + 22.0 } else { inner.bottom() - 38.0 };
     let above = if meta.is_empty() {
         buttons_y - 16.0
     } else {
@@ -200,16 +219,21 @@ pub(super) fn artist_header(ui: &mut Ui, artist: &crate::backend::ArtistPage, ac
         );
         buttons_y - 48.0
     };
-    let mut px = egui::lerp(30.0..=(w * 0.067).clamp(38.0, 74.0), scale);
-    let width = inner.width() * if w > 650.0 { 0.66 } else { 1.0 };
-    let g = loop {
-        let line = widgets::galley(ui, &artist.name, theme::bold(px), Color32::WHITE, width);
-        if px <= 37.0 || !widgets::is_elided(&line, &artist.name) {
-            break line;
+    let pos = pos2(inner.left(), (above - g.size().y).max(inner.top()));
+    if widgets::is_elided(&g, &artist.name) {
+        let text_rect = Rect::from_min_size(pos, g.size());
+        let name = widgets::named(ui.interact(text_rect, ui.scope_id().with("full-artist-name"), Sense::click()), &artist.name);
+        widgets::focus_ring(ui, &name, text_rect, 6.0);
+        if name.has_focus() {
+            egui::Tooltip::for_widget(&name).show(|ui| { ui.label(&artist.name); });
         }
-        px = (px - 8.0).max(37.0);
-    };
-    widgets::galley_tipped(ui, pos2(inner.left(), above - g.size().y), g, Color32::WHITE, &artist.name);
+    }
+    widgets::galley_tipped(ui, pos, g, Color32::WHITE, &artist.name);
+    if separate {
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(controls);
+        return;
+    }
     padded(ui, inner.with_min_y(buttons_y).expand2(vec2(0.0, 2.0)), |ui| {
         ui.horizontal(controls);
     });
@@ -224,7 +248,8 @@ pub(super) fn compact_action(ui: &mut Ui, label: &str, glyph: char, compact: boo
 }
 
 fn feature(ui: &mut Ui, card: &Card, label: &str, width: f32, title_size: f32, accent: Color32, acts: &mut Vec<Action>) {
-    let (r, resp) = ui.allocate_exact_size(vec2(width, 198.0), Sense::click());
+    let short = short_window(ui);
+    let (r, resp) = ui.allocate_exact_size(vec2(width, if short { 125.0 } else { 198.0 }), Sense::click());
     if !ui.is_rect_visible(r) {
         return;
     }
@@ -235,7 +260,12 @@ fn feature(ui: &mut Ui, card: &Card, label: &str, width: f32, title_size: f32, a
         let tone = theme::lerp_color(super::super::rubioh::BASE, accent, 0.22);
         ui.painter().rect_filled(r, RADIUS, tone);
         let tile = r.with_min_x(r.right() - (width * 0.64).min(r.height() * 1.65));
-        widgets::banner(ui, &card.thumbs, tile, RADIUS, 0.30, Color32::WHITE);
+        if card.thumbs.is_empty() {
+            let center = tile.right_center() - vec2(r.height() * 0.5, 0.0);
+            widgets::artist_initials(ui, Rect::from_center_size(center, egui::Vec2::splat(r.height() * 0.75)), &card.title);
+        } else {
+            widgets::banner(ui, &card.thumbs, tile, RADIUS, 0.30, Color32::WHITE);
+        }
         let ramp = shell::ramp_texture(ui.ctx());
         let uv = Rect::from_min_max(pos2(0.16, 0.75), pos2(1.0, 0.75));
         ui.painter().add(egui::epaint::RectShape::filled(tile, RADIUS, tone).with_texture(ramp.id(), uv));
@@ -244,7 +274,7 @@ fn feature(ui: &mut Ui, card: &Card, label: &str, width: f32, title_size: f32, a
         photo(ui, r, &card.thumbs, accent, 0.35);
     }
     widgets::focus_ring(ui, &resp, r, RADIUS);
-    let box_r = r.shrink(24.0);
+    let box_r = r.shrink(if short { 14.0 } else { 24.0 });
     let start = box_r.top();
     let x = box_r.left();
     widgets::text_at(
@@ -258,19 +288,21 @@ fn feature(ui: &mut Ui, card: &Card, label: &str, width: f32, title_size: f32, a
     let title = widgets::galley(
         ui,
         &card.title,
-        theme::bold(title_size),
+        theme::bold(if short { title_size.min(27.0) } else { title_size }),
         Color32::WHITE,
         box_r.width(),
     );
     widgets::galley_tipped(ui, pos2(x, start + 18.0), title, Color32::WHITE, &card.title);
-    widgets::text_at(
-        ui,
-        pos2(x, start + 73.0),
-        if artist { tr!("nav-artist-preview") } else { &card.subtitle },
-        theme::regular(14.0),
-        Color32::from_gray(230),
-        box_r.width(),
-    );
+    if !short {
+        widgets::text_at(
+            ui,
+            pos2(x, start + 73.0),
+            if artist { tr!("nav-artist-preview") } else { &card.subtitle },
+            theme::regular(14.0),
+            Color32::from_gray(230),
+            box_r.width(),
+        );
+    }
     padded(ui, box_r.with_min_y(box_r.bottom() - 42.0), |ui| {
         ui.horizontal(|ui| {
             super::play_pill(ui, acts, &card.target, || Some(Action::PlayCollection(card.target.clone(), false)));
@@ -333,7 +365,7 @@ pub(super) fn moods(ui: &mut Ui, groups: &[crate::ytm::MoodGroup], images: &[Car
     }
     let id = ui.make_persistent_id("explore-all-moods");
     let mut expanded = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or_default();
-    let (cols, side) = columns(ui.available_width(), 184.0, 5);
+    let (cols, side) = mood_columns(ui.available_width(), count);
     ui.horizontal_wrapped(|ui| {
         heading(ui, tr!("nav-mood-genres"));
         if count > cols {
@@ -351,7 +383,9 @@ pub(super) fn moods(ui: &mut Ui, groups: &[crate::ytm::MoodGroup], images: &[Car
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(GAP, GAP);
         for (i, m) in groups.iter().flat_map(|g| &g.moods).take(visible).enumerate() {
-            let (r, response) = ui.allocate_exact_size(vec2(side, 83.0), Sense::click());
+            // egui rounds individual positions to device pixels. Leave slack for
+            // every cell so the final category cannot wrap on its own.
+            let (r, response) = ui.allocate_exact_size(vec2((side - 0.6).max(1.0), 83.0), Sense::click());
             if !ui.is_rect_visible(r) {
                 continue;
             }
@@ -376,6 +410,22 @@ pub(super) fn moods(ui: &mut Ui, groups: &[crate::ytm::MoodGroup], images: &[Car
         }
     });
     ui.add_space(18.0);
+}
+
+fn mood_columns(width: f32, count: usize) -> (usize, f32) {
+    let (n, side) = columns(width, 184.0, count.clamp(1, 6));
+    if n > 2 && count > n && count % n == 1 {
+        columns(width, 184.0, n - 1)
+    } else {
+        (n, side)
+    }
+}
+
+#[test]
+fn moods_fit_the_last_category_and_balance_the_next_row() {
+    assert_eq!(mood_columns(1636.0, 5).0, 5);
+    assert_eq!(mood_columns(1636.0, 6).0, 6);
+    assert_eq!(mood_columns(880.0, 5).0, 3);
 }
 
 pub(super) fn view_button(ui: &mut Ui, list: bool, selected: bool) -> bool {
@@ -565,6 +615,11 @@ mod tests {
 
     #[test]
     fn featured_mix_and_artist_open_or_play_their_own_target() {
+        check_feature_hits(780.0, 152.0);
+        check_feature_hits(480.0, 92.0);
+    }
+
+    fn check_feature_hits(height: f32, play_y: f32) {
         use crate::model::Target;
         let ctx = egui::Context::default();
         for target in [Target::Playlist("RDTMAtest".into()), Target::Artist("UCtest".into())] {
@@ -575,7 +630,7 @@ mod tests {
             let render = |events| {
                 let mut actions = Vec::new();
                 let raw = egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(600.0, 320.0))),
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(600.0, height))),
                     events, ..Default::default()
                 };
                 ctx.run_ui(raw, |ui| {
@@ -584,7 +639,7 @@ mod tests {
                 actions
             };
             render(vec![]);
-            for (pos, play) in [(pos2(350.0, 64.0), false), (pos2(49.0, 152.0), true)] {
+            for (pos, play) in [(pos2(350.0, 64.0), false), (pos2(49.0, play_y), true)] {
                 let press = |pressed| egui::Event::PointerButton {
                     pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
                 };

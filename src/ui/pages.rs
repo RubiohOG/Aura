@@ -52,6 +52,12 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
     if let Some(y) = super::dev_var("YTM_SCROLL").and_then(|v| v.parse::<f32>().ok()) {
         area = area.vertical_scroll_offset(y);
     }
+    // Keep the last track reachable while the selection toolbar is pinned.
+    let toolbar = app.panels.enabled && app.selection.on(&page);
+    let bottom_edge = ui.available_rect_before_wrap().bottom();
+    if toolbar {
+        area = area.max_height((ui.available_height() - insets[1] - 82.0).max(64.0));
+    }
     let out = area.show(ui, |ui| {
         let trailing = if app.panels.enabled { f32::from(crate::preset::rubioh::INSET) } else { 20.0 };
         ui.set_max_width((ui.available_width() - trailing).max(0.0));
@@ -85,10 +91,10 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
         } else {
             40.0
         };
-        ui.add_space(bottom + insets[1]);
+        ui.add_space(if toolbar { 8.0 } else { bottom + insets[1] });
     });
     app.page_scrolled = out.state.clamped_offset().y;
-    selection_bar(app, ui.ctx(), &page, out.inner_rect);
+    selection_bar(app, ui.ctx(), &page, if toolbar { out.inner_rect.with_max_y(bottom_edge) } else { out.inner_rect });
     // Infinite scroll on home: fetch the next shelves when nearing the bottom.
     if page == Page::Home && (!app.panels.enabled || app.discover.more) {
         let remaining = out.content_size.y - (out.state.clamped_offset().y + out.inner_rect.height());
@@ -1130,7 +1136,7 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
         search_all(app, ui, q, section, pick, now);
         return;
     }
-    if app.panels.enabled {
+    if app.panels.enabled && !onda::short_window(ui) {
         ui.add_space(8.0);
         onda::title(ui, tr!("settings-search-results"));
         ui.add_space(10.0);
@@ -1189,7 +1195,7 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
                 if available && chip(ui, label, false).clicked() { show_all = Some(section); }
             }
         });
-        ui.add_space(12.0);
+        ui.add_space(if onda::short_window(ui) { 4.0 } else { 12.0 });
     }
     // The spelling the answer went by, as it says so.
     match &r.spelling {
@@ -1284,7 +1290,7 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
     } else {
         top_card(ui, acts);
         if !tracks.is_empty() || r.tracks_more.is_some() {
-            ui.add_space(26.0);
+            ui.add_space(if rows.onda && onda::short_window(ui) { 8.0 } else { 26.0 });
             songs(ui, acts);
         }
     }
@@ -1589,12 +1595,15 @@ const SONGS_MIN_W: f32 = 320.0;
 fn top_result(ui: &mut Ui, c: &Card, liked: bool, pick: bool, acts: &mut Vec<Action>, design: Option<(f32, Color32)>) {
     ui.vertical(|ui| {
         if let Some((width, _)) = design { ui.set_width(width); ui.add_space(5.0); }
-        ui.label(RichText::new(crate::tr!("nav-top-result")).font(theme::bold(24.0)));
-        ui.add_space(8.0);
+        let short = design.is_some_and(|(w, _)| w >= 355.0) && onda::short_window(ui);
+        if !short {
+            ui.label(RichText::new(crate::tr!("nav-top-result")).font(theme::bold(24.0)));
+            ui.add_space(8.0);
+        }
         // Narrower in a window too narrow for it.
         let w = design.map_or_else(|| ui.available_width().clamp(260.0, TOP_RESULT_W), |d| d.0);
         let scale = onda::header_scale(ui.ctx().content_rect().height());
-        let height = if design.is_some() { egui::lerp(130.0..=250.0, scale) } else { 236.0 };
+        let height = if short { 76.0 } else if design.is_some() { egui::lerp(130.0..=250.0, scale) } else { 236.0 };
         let (rect, resp) = ui.allocate_exact_size(vec2(w, height), Sense::click());
         let resp = named(resp, &c.title).on_hover_cursor(egui::CursorIcon::PointingHand);
         let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), widgets::pointer_on(&resp), 0.2);
@@ -1603,25 +1612,29 @@ fn top_result(ui: &mut Ui, c: &Card, liked: bool, pick: bool, acts: &mut Vec<Act
             ui.painter().rect_filled(rect, onda::RADIUS, theme::glass(0.055));
             onda::fade(ui, rect, onda::RADIUS, tint);
             onda::outline(ui, rect, onda::RADIUS);
-            let side = (w * 0.28).clamp(85.0, 142.0).min(height - 32.0);
-            let img = Rect::from_min_size(rect.left_center()+vec2(24.0, -side/2.0), Vec2::splat(side));
+            let side = if short { 52.0 } else { (w * 0.28).clamp(85.0, 142.0).min(height - 32.0) };
+            let img = Rect::from_min_size(rect.left_center()+vec2(if short { 12.0 } else { 24.0 }, -side/2.0), Vec2::splat(side));
             paint_cover(ui, img, &c.thumbs, if c.round { side/2.0 } else { 16.0 }, 1.0);
-            let x = img.right() + 22.0;
+            let x = img.right() + if short { 12.0 } else { 22.0 };
             let right = rect.right() - 20.0;
             let y = rect.center().y;
-            let size = (w * 0.085).clamp(25.0, egui::lerp(28.0..=44.0, scale));
-            let g = widgets::galley(ui, &c.title, theme::bold(size), theme::text(), right-x);
-            widgets::galley_tipped(ui, pos2(x, y - egui::lerp(33.0..=48.0, scale)), g, theme::text(), &c.title);
-            widgets::linked_text(ui, pos2(x, y - egui::lerp(54.0..=74.0, scale)), &c.subtitle, &c.links, theme::semibold(14.0), theme::text_dim(), right-x, acts);
-            let buttons_y = y + egui::lerp(9.0..=28.0, scale);
-            let area = Rect::from_min_max(pos2(x, buttons_y), pos2(right, buttons_y + 46.0));
+            let size = if short { 20.0 } else { (w * 0.085).clamp(25.0, egui::lerp(28.0..=44.0, scale)) };
+            let buttons_x = if short { right - 148.0 } else { x };
+            let text_w = if short { buttons_x - x - 8.0 } else { right - x };
+            let g = widgets::galley(ui, &c.title, theme::bold(size), theme::text(), text_w);
+            let title_y = y - if short { 3.0 } else { egui::lerp(33.0..=48.0, scale) };
+            let sub_y = y - if short { 23.0 } else { egui::lerp(54.0..=74.0, scale) };
+            widgets::galley_tipped(ui, pos2(x, title_y), g, theme::text(), &c.title);
+            widgets::linked_text(ui, pos2(x, sub_y), &c.subtitle, &c.links, theme::semibold(14.0), theme::text_dim(), text_w, acts);
+            let buttons_y = if short { y - 19.0 } else { y + egui::lerp(9.0..=28.0, scale) };
+            let area = Rect::from_min_max(pos2(buttons_x, buttons_y), pos2(right, buttons_y + 46.0));
             onda::padded(ui, area, |ui| {
                 ui.horizontal(|ui| {
                     play_pill(ui, acts, &c.target, || Some(match &c.target {
                         Target::Song(_) => Action::Open(c.target.clone()),
                         t => Action::PlayCollection(t.clone(), false),
                     }));
-                    if let Target::Song(track) = &c.target && ui.available_width() > 40.0
+                    if !short && let Target::Song(track) = &c.target && ui.available_width() > 40.0
                         && onda::compact_action(ui, tr!("ui-radio"), icon::RADIO, ui.available_width()<115.0) {
                         acts.push(Action::Radio(track.clone()));
                     }
@@ -1648,7 +1661,7 @@ fn top_result(ui: &mut Ui, c: &Card, liked: bool, pick: bool, acts: &mut Vec<Act
             && super::hook_preview::row(ui, t, widgets::pointer_on(&resp) && active.is_none())
         {
             ui.painter().rect_filled(img, theme::card_radius(), theme::shade(0.45));
-            widgets::equalizer(ui, img.shrink(32.0), ui.input(|i| i.time), true, Color32::WHITE);
+            widgets::equalizer(ui, img.shrink(32.0_f32.min(img.width() * 0.27)), ui.input(|i| i.time), true, Color32::WHITE);
         }
         let clicked = design.is_none() && {
             let pc = rect.right_bottom() + vec2(-44.0, -44.0 + 6.0 * (1.0 - h));
@@ -1892,7 +1905,21 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                         acts.push(Action::SaveToLibrary(Target::Playlist(save_id), !saved));
                     }
             }
-            if let Some((.., true)) = run {
+            if onda && is_album && let Some((done, total, stopping)) = run {
+                if stopping {
+                    ui.add_enabled_ui(false, |ui| {
+                        widgets::round_action(ui, tr!("ui-stopping"), icon::HISTORY);
+                    });
+                } else {
+                    let label = format!("{} · {}", tr!("ui-cancel-download"), tr!("ui-download-progress", done = done, total = total));
+                    let cancel = widgets::round_action(ui, &label, icon::X);
+                    let fraction = done as f32 / total.max(1) as f32;
+                    widgets::progress_ring(ui, cancel.rect.center(), 16.0, fraction, theme::text());
+                    if cancel.clicked() {
+                        acts.push(Action::CancelDownload(id.to_owned()));
+                    }
+                }
+            } else if let Some((.., true)) = run {
                 // Cancelled: the songs on their way finish first.
                 pill(ui, crate::tr!("ui-stopping"), None, false);
             } else if let Some((done, total, _)) = run {
@@ -1901,7 +1928,11 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                 }
             } else if downloaded {
                 let tip = if c.is_show() { tr!("ui-all-episodes-downloaded") } else { tr!("ui-all-downloaded") };
-                pill(ui, crate::tr!("ui-downloaded"), Some(icon::CHECK), false).on_hover_text(tip);
+                if onda && is_album {
+                    widgets::round_action(ui, tip, icon::CHECK);
+                } else {
+                    pill(ui, crate::tr!("ui-downloaded"), Some(icon::CHECK), false).on_hover_text(tip);
+                }
             } else if !tracks.is_empty() && onda::compact_action(ui, tr!("settings-download"), icon::DOWNLOAD, onda) {
                 // A whole list goes as it is; a partial one is fetched in full by the backend.
                 acts.push(Action::DownloadMany(Some(target.clone()), c.title.clone(), o.complete.then(|| tracks.clone())));
@@ -2481,15 +2512,30 @@ fn more_link(ui: &mut Ui, label: &str) -> bool {
 
 // ------------------------------------------------------------------ library
 
+fn library_tools(ui: &mut Ui, find: &mut ListFind, page: &Page, view: egui::Id, as_list: &mut bool) {
+    for show_list in [true, false] {
+        if onda::view_button(ui, show_list, *as_list == show_list) {
+            *as_list = show_list;
+            ui.data_mut(|d| d.insert_temp(view, *as_list));
+        }
+    }
+    sort_pill(ui, find, page);
+    find.filter_cards(ui, page);
+}
+
 fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
     let onda = app.panels.enabled;
     let dedicated = matches!(tab, LibTab::Albums | LibTab::Artists | LibTab::Songs | LibTab::Downloads);
+    let view = ui.make_persistent_id(("library-view",tab));
+    let mut as_list = onda && ui.data(|d| d.get_temp::<bool>(view)).unwrap_or_default();
+    let in_title = onda && app.library.is_some() && matches!(tab, LibTab::Playlists | LibTab::Podcasts)
+        && ui.available_width() >= if app.logged_in && tab == LibTab::Playlists { 880.0 } else { 700.0 };
     if onda {
         ui.add_space(8.0);
         if tab != LibTab::Songs || !app.logged_in && app.library.is_none() {
             ui.horizontal_wrapped(|ui| {
                 onda::title(ui, if dedicated {tab.label()} else {tr!("nav-library")});
-                if matches!(tab, LibTab::Playlists | LibTab::Downloads) {
+                if in_title || matches!(tab, LibTab::Playlists | LibTab::Downloads) {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if tab == LibTab::Downloads {
                             if onda::compact_action(ui, tr!("nav-download-settings"), icon::SETTINGS, ui.available_width() < 204.0) {
@@ -2499,8 +2545,11 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                             if let Some(bytes) = app.download_bytes.filter(|&b| b > 0) && ui.available_width() > 265.0 {
                                 ui.label(RichText::new(tr!("nav-download-size", size = crate::cache::size_text(bytes))).color(theme::text_dim()));
                             }
-                        } else if app.logged_in && pill(ui, tr!("ui-new-playlist"), Some(icon::LIST_PLUS), false).clicked() {
+                        } else if tab == LibTab::Playlists && app.logged_in && pill(ui, tr!("ui-new-playlist"), Some(icon::LIST_PLUS), false).clicked() {
                             app.actions.push(Action::NewPlaylist(Vec::new()));
+                        }
+                        if in_title {
+                            library_tools(ui, &mut app.find, &app.page, view, &mut as_list);
                         }
                     });
                 }
@@ -2616,7 +2665,8 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                 return;
             }
             let Some(songs) = &app.downloads else { return };
-            if onda && !app.download_runs.is_empty() { onda::heading(ui,tr!("nav-downloading")); }
+            let short = onda && onda::short_window(ui);
+            if onda && !short && !app.download_runs.is_empty() { onda::heading(ui,tr!("nav-downloading")); }
             // Side by side, as many to a line as fit at 280 wide or more.
             let mut cancel = None;
             let (gap, full) = (8.0, ui.available_width());
@@ -2636,26 +2686,42 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
             if let Some(key) = cancel {
                 app.actions.push(Action::CancelDownload(key));
             }
-            if onda && !app.download_runs.is_empty() {
+            if short && !app.download_runs.is_empty() {
+                ui.add_space(8.0);
+            } else if onda && !app.download_runs.is_empty() {
                 ui.add_space(20.0);
                 onda::heading(ui, tr!("nav-available-offline"));
                 ui.add_space(8.0);
             }
-            let separate = ui.available_width() < if onda { 900.0 } else { 750.0 };
+            let separate = ui.available_width() < if short { 580.0 } else if onda { 900.0 } else { 750.0 };
             ui.horizontal_wrapped(|ui| {
                 if !songs.is_empty() {
                     if pill(ui, crate::tr!("ui-play"), Some(icon::PLAY), true).clicked() {
                         app.actions.push(play_all(&app.find, &app.page, songs));
                     }
-                    if pill(ui, crate::tr!("ui-shuffle"), Some(icon::SHUFFLE), false).clicked() {
+                    if onda::compact_action(ui, crate::tr!("ui-shuffle"), icon::SHUFFLE, short) {
                         app.actions.push(Action::Shuffle(songs.clone()));
                     }
                 }
-                if pill(ui, crate::tr!("nav-open-folder"), Some(icon::FOLDER_OPEN), false).clicked() {
+                if short {
+                    let more = widgets::more_pill(ui, tr!("ui-more-options"));
+                    widgets::menu_popup(&more).show(|ui| {
+                        widgets::menu_body(ui, 190.0);
+                        if widgets::menu_action(ui, Some(icon::FOLDER_OPEN), tr!("nav-open-folder")) {
+                            crate::downloads::open_folder();
+                        }
+                    });
+                } else if pill(ui, crate::tr!("nav-open-folder"), Some(icon::FOLDER_OPEN), false).clicked() {
                     crate::downloads::open_folder();
                 }
                 if !songs.is_empty() {
-                    select_pill(ui, &mut app.selection, &app.page);
+                    if short && !app.selection.on(&app.page) {
+                        if onda::compact_action(ui, tr!("ui-select"), icon::LIST_CHECKS, true) {
+                            app.selection.start(&app.page);
+                        }
+                    } else {
+                        select_pill(ui, &mut app.selection, &app.page);
+                    }
                     if !separate {
                         find_box_right(ui, &mut app.find, &mut app.selection, &app.page, songs);
                     }
@@ -2760,23 +2826,12 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                 LibTab::Songs | LibTab::Saved | LibTab::History | LibTab::Uploads | LibTab::Downloads => unreachable!(),
             };
             let page = &app.page;
-            let view = ui.make_persistent_id(("library-view",tab));
             let filter = view.with("subset");
-            let mut as_list = onda && ui.data(|d| d.get_temp::<bool>(view)).unwrap_or_default();
             let mut subset = onda && dedicated && ui.data(|d| d.get_temp::<bool>(filter)).unwrap_or_default();
             if onda {
-                let tools = |ui: &mut Ui| {
-                    for show_list in [true, false] {
-                        if onda::view_button(ui, show_list, as_list == show_list) {
-                            as_list = show_list;
-                            ui.data_mut(|d| d.insert_temp(view, as_list));
-                        }
-                    }
-                    sort_pill(ui, &mut app.find, page);
-                    app.find.filter_cards(ui, page);
-                };
+                let tools = |ui: &mut Ui| library_tools(ui, &mut app.find, page, view, &mut as_list);
                 let wide = dedicated && ui.available_width() >= 815.0;
-                let mut tools = Some(tools);
+                let mut tools = (!in_title).then_some(tools);
                 if dedicated {
                     ui.horizontal_wrapped(|ui| {
                         let label = if tab == LibTab::Albums { tr!("nav-has-downloads") } else { tr!("nav-on-albums") };
@@ -3090,19 +3145,12 @@ fn settings_inline(app: &mut App, ui: &mut Ui) {
     r.max.x -= f32::from(crate::preset::rubioh::INSET);
     let narrow = r.width() < 796.0;
     if narrow {
-        settings_header(app,ui,r.with_max_y(r.top()+SETTINGS_HEAD),true);
+        settings_header(app, ui, r.with_max_y(r.top() + SETTINGS_HEAD), true);
         r.min.y += SETTINGS_HEAD;
-        if app.settings_page && !filtering() {
+        if app.settings_page || filtering() {
             settings_body(app, ui, r, false);
         } else {
-            let mut field = ui.new_child(egui::UiBuilder::new().max_rect(r.with_max_y(r.top()+SETTINGS_SEARCH_H)));
-            settings_search(app, &mut field);
-            r.min.y += SETTINGS_SEARCH_H + 8.0;
-            if filtering() {
-                settings_body(app, ui, r, false);
-            } else {
-                settings_nav(app, &mut ui.new_child(egui::UiBuilder::new().max_rect(r)), true);
-            }
+            settings_nav(app, &mut ui.new_child(egui::UiBuilder::new().max_rect(r)), true);
         }
     } else {
         let head = r.with_max_y(r.top() + 46.0);
@@ -3110,8 +3158,6 @@ fn settings_inline(app: &mut App, ui: &mut Ui) {
         onda::title(&mut row, tr!("settings-title"));
         row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if widgets::icon_button(ui, icon::X, 16.0, tr!("ui-close"), false).clicked() { app.settings_open = false; }
-            let at = Rect::from_center_size(pos2(ui.cursor().right()-122.0,head.center().y),vec2(244.0,SETTINGS_SEARCH_H));
-            ui.scope_builder(egui::UiBuilder::new().max_rect(at).layout(egui::Layout::top_down(egui::Align::Min)), |ui| settings_search(app,ui));
             let reasons = restart_reasons(app);
             if !reasons.is_empty() && pill(ui,tr!("settings-restart-to-apply"),None,true).on_hover_text(reasons.join("\n\n")).clicked() {
                 app.restart(ui.ctx());
@@ -3301,7 +3347,13 @@ fn settings_body(app: &mut App, ui: &mut Ui, rect: Rect, title: bool) {
         egui::Frame::new().inner_margin(egui::Margin { left: side, right: side, top: 0, bottom: 0 }).show(ui, |ui| {
             ui.set_width(col);
             if filtering() {
-                for tab in SettingsTab::ALL {
+                // A theme name like "Glass" should not obscure the matching
+                // playback control. Keep the current category first.
+                let mut tabs = SettingsTab::ALL;
+                if app.panels.enabled {
+                    tabs.sort_by_key(|&tab| (tab != app.settings_tab, tab == SettingsTab::Themes));
+                }
+                for tab in tabs {
                     FILTER.with_borrow_mut(|f| f.tab = tab.label());
                     settings_tab(app, ui, tab);
                 }
@@ -3475,10 +3527,11 @@ fn settings_nav_row(ui: &mut Ui, tab: SettingsTab, selected: bool, chevron: bool
     resp
 }
 
-fn settings_search(app: &mut App, ui: &mut Ui) {
-    let (rect, field) = ui.allocate_exact_size(vec2(ui.available_width(), SETTINGS_SEARCH_H), Sense::click());
+pub(super) fn settings_search(app: &mut App, ui: &mut Ui) {
+    let height = if app.panels.enabled { ui.available_height().clamp(SETTINGS_SEARCH_H, 40.0) } else { SETTINGS_SEARCH_H };
+    let (rect, field) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
     let field = field.on_hover_cursor(egui::CursorIcon::Text);
-    ui.painter().rect_filled(rect, theme::corner(9.0), theme::glass(0.07));
+    ui.painter().rect_filled(rect, theme::corner(if app.panels.enabled { height / 2.0 } else { 9.0 }), theme::glass(0.07));
     widgets::icon_at(ui, pos2(rect.left() + 16.0, rect.center().y), icon::SEARCH, 14.0, theme::text_dim());
     let clearable = !app.settings_query.is_empty();
     let end = rect.right() - if clearable { 32.0 } else { 34.0 };
@@ -3512,7 +3565,8 @@ fn settings_search(app: &mut App, ui: &mut Ui) {
         ui.painter().rect_stroke(key, theme::corner(4.0), egui::Stroke::new(1.0, theme::glass(0.16)), egui::StrokeKind::Inside);
         ui.painter().text(key.center(), Align2::CENTER_CENTER, "/", theme::semibold(11.0), theme::text_faint());
     }
-    if field.clicked() || (!ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Slash))) {
+    if field.clicked() || ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F))
+        || (!ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Slash))) {
         edit.request_focus();
     }
     // Esc takes the focus from a text box: it clears this one too.
@@ -3579,11 +3633,17 @@ fn settings_account(app: &mut App, ui: &mut Ui) {
                 }
             });
             divider(ui);
-            setting_row(ui, tr!("settings-sign-in-with-cookies"), Some(tr!("settings-sign-in-with-cookies-desc")), |ui| {
-                if pill(ui, tr!("settings-paste-cookies"), None, false).clicked() {
-                    app.cookie_import_open = !app.cookie_import_open;
-                }
-            });
+            let advanced = !app.panels.enabled || filtering() || disclosure(ui, "account-methods", tr!("settings-advanced"));
+            if advanced {
+                setting_row(ui, tr!("settings-sign-in-with-cookies"), Some(tr!("settings-sign-in-with-cookies-desc")), |ui| {
+                    if pill(ui, tr!("settings-paste-cookies"), None, false).clicked() {
+                        app.cookie_import_open = !app.cookie_import_open;
+                    }
+                });
+            } else if app.cookie_import_open {
+                app.cookie_import_open = false;
+                app.cookie_input.clear();
+            }
             if app.cookie_import_open {
                 ui.add_space(4.0);
                 if super::account::cookie_paste_box(
@@ -4689,10 +4749,23 @@ fn settings_themes(app: &mut App, ui: &mut Ui) {
 }
 
 /// Settings › Appearance: the background, the window and the type.
+fn disclosure(ui: &mut Ui, key: &'static str, label: &str) -> bool {
+    let id = ui.make_persistent_id(key);
+    let mut expanded = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or_default();
+    let glyph = if expanded { icon::CHEVRON_DOWN } else { icon::CHEVRON_RIGHT };
+    if pill(ui, label, Some(glyph), false).clicked() {
+        expanded = !expanded;
+        ui.data_mut(|d| d.insert_temp(id, expanded));
+    }
+    expanded
+}
+
 fn settings_appearance(app: &mut App, ui: &mut Ui) {
     if app.panels.enabled && !filtering() && let Some(track) = app.current() {
         ui.add_space(12.0);
-        onda::preview(ui, track, app.accent_color(), app.adaptive_glass, app.audio.status.playing.load(Ordering::Relaxed));
+        if !onda::short_window(ui) || disclosure(ui, "appearance-preview", tr!("settings-preview")) {
+            onda::preview(ui, track, app.accent_color(), app.adaptive_glass, app.audio.status.playing.load(Ordering::Relaxed));
+        }
     }
     let custom = crate::preset::rubioh::enabled() && app.look().chrome.bar_experiment.is_some();
     if custom {
@@ -5993,6 +6066,12 @@ fn play_on_picker(app: &mut App, ui: &mut Ui) {
 /// "Play on", in `popup` (`opened` this frame): this computer's sound cards, then speakers
 /// on the network. For Settings › Playback and the player bar's button.
 pub(super) fn play_on_menu(app: &mut App, opened: bool, popup: egui::Popup, width: f32) {
+    popup.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        play_on_contents(app, ui, opened, width);
+    });
+}
+
+pub(super) fn play_on_contents(app: &mut App, ui: &mut Ui, opened: bool, width: f32) {
     use crate::destination::{self, Destination};
     // Listed when opened, so a device that just connected shows up. Only then: the player
     // bar draws this every frame, and listing asks the system each time.
@@ -6006,12 +6085,11 @@ pub(super) fn play_on_menu(app: &mut App, opened: bool, popup: egui::Popup, widt
         app.output_devices = crate::audio::output_devices(card);
         destination::discover();
         // The time first: reading it inside `data_mut` would wait on the lock it holds.
-        let now = popup.ctx().input(|i| i.time);
-        popup.ctx().data_mut(|d| d.insert_temp(since, now));
+        let now = ui.ctx().input(|i| i.time);
+        ui.ctx().data_mut(|d| d.insert_temp(since, now));
     }
     let mut pick: Option<(Destination, String)> = None;
-    // It stays open on a pick, to watch the speaker connect or pick again.
-    popup.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+    {
         // Speakers turn up as they answer, and connect a while after they're picked.
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
         app.speakers_wanted = Some(std::time::Instant::now());
@@ -6073,7 +6151,7 @@ pub(super) fn play_on_menu(app: &mut App, opened: bool, popup: egui::Popup, widt
                 widgets::text_at(ui, pos2(r.left() + 38.0, r.center().y - 8.0), note, theme::regular(13.0), theme::text_faint(), r.width() - 50.0);
             }
         });
-    });
+    }
     if let Some((to, name)) = pick {
         app.set_destination(to, name);
     }
@@ -6514,7 +6592,7 @@ pub(super) fn dropdown_button(ui: &mut Ui, value: &str, width: f32, name: &str) 
 
 /// A dropdown list that scrolls past `max_height`. While it does, rows stop short of a
 /// thin scrollbar instead of running under it.
-fn dropdown_list(ui: &mut Ui, max_height: f32, add: impl FnOnce(&mut Ui)) {
+pub(super) fn dropdown_list(ui: &mut Ui, max_height: f32, add: impl FnOnce(&mut Ui)) {
     let key = ui.scope_id().with("overflows");
     let overflows = ui.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
     let scroll = &mut ui.spacing_mut().scroll;

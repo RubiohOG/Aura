@@ -1249,6 +1249,31 @@ pub fn paint_disc(ui: &Ui, center: Pos2, r: f32, song: &Track, angle: f32, tint:
     true
 }
 
+pub(super) fn artist_initials(ui: &Ui, rect: Rect, name: &str) {
+    let colors = [
+        [69, 57, 110], [29, 86, 100], [103, 53, 89], [49, 74, 113], [42, 87, 78], [110, 67, 55],
+    ];
+    let [r, g, b] = colors[egui::Id::unique(name).value() as usize % colors.len()];
+    let radius = rect.width().min(rect.height()) * 0.5;
+    ui.painter().circle_filled(rect.center(), radius, Color32::from_rgb(r, g, b));
+    let initials = name.split_whitespace().take(2).filter_map(|s| s.chars().next()).collect::<String>().to_uppercase();
+    let text = galley(ui, &initials, theme::bold(radius * 0.72), Color32::WHITE, radius * 1.8);
+    ui.painter().galley(rect.center() - text.size() * 0.5, text, Color32::WHITE);
+}
+
+pub(super) fn progress_ring(ui: &Ui, center: Pos2, radius: f32, fraction: f32, color: Color32) {
+    ui.painter().circle_stroke(center, radius, egui::Stroke::new(2.0, theme::glass(0.2)));
+    if fraction > 0.0 {
+        let fraction = fraction.min(1.0);
+        let steps = ((fraction * 64.0).ceil() as usize).max(2);
+        let points = (0..=steps).map(|i| {
+            let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * fraction * i as f32 / steps as f32;
+            center + vec2(a.cos(), a.sin()) * radius
+        });
+        ui.painter().add(egui::Shape::line(points.collect(), egui::Stroke::new(2.0, color)));
+    }
+}
+
 /// Album/playlist/artist/song card with hover zoom, scrim and a play button. `pin`: see
 /// `card_menu_contents`.
 pub fn card(ui: &mut Ui, c: &Card, width: f32, liked: bool, pin: Option<Side>, acts: &mut Vec<Action>) {
@@ -1288,6 +1313,8 @@ pub fn card_sized(ui: &mut Ui, c: &Card, size: Vec2, wide: bool, liked: bool, pi
     let zoom = 1.0 + cl.image_zoom * h * theme::hover_k();
     if wide {
         paint_cover_wide(ui, img, &c.thumbs, radius, zoom);
+    } else if portrait && c.thumbs.is_empty() {
+        artist_initials(ui, img, &c.title);
     } else {
         paint_cover(ui, img, &c.thumbs, radius, zoom);
     }
@@ -1348,7 +1375,12 @@ pub fn card_sized(ui: &mut Ui, c: &Card, size: Vec2, wide: bool, liked: bool, pi
         play_hit = p.clicked();
     }
     let tcolor = theme::text();
-    let title = galley_wrapped(ui, &c.title, theme::weighted(cl.title_weight, cl.title_px), tcolor, width, if portrait { 1 } else { 2 });
+    let title_font = theme::weighted(cl.title_weight, cl.title_px);
+    let title = if portrait {
+        galley(ui, &c.title, title_font, tcolor, width)
+    } else {
+        galley_wrapped(ui, &c.title, title_font, tcolor, width, 2)
+    };
     let title_h = title.size().y;
     let title_x = if portrait { rect.center().x - title.size().x * 0.5 } else { rect.left() };
     let title_pos = pos2(title_x, img.bottom() + 10.0);
@@ -1721,7 +1753,7 @@ fn menu_row_at(ui: &mut Ui, glyph: Option<char>, label: &str, arrow: bool, unlik
     });
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width().max(need), m.row_px.max(26.0)), Sense::click());
     let response = named(response, label).on_hover_cursor(egui::CursorIcon::PointingHand);
-    let lit = response.hovered() || (opens && submenu_open(ui, &response));
+    let lit = menu_focus(ui, &response) || response.hovered() || (opens && submenu_open(ui, &response));
     if lit {
         ui.painter().rect_filled(rect, theme::menu_row_radius(), theme::glass(m.hover));
     }
@@ -1776,8 +1808,63 @@ pub fn song_hidden(ctx: &egui::Context, id: &str) -> bool {
 /// `remove`: the song's row in your own playlist, when the song can come out. `queued`:
 /// where it is in the queue, for a row of the queue's own.
 pub fn song_menu(ui: &mut Ui, t: &Track, album: Option<&str>, liked: bool, remove: Option<&PlaylistRemove>, queued: Option<usize>, acts: &mut Vec<Action>) {
+    song_popup_body(ui, |ui| song_actions(ui, t, album, liked, remove, queued, acts));
+}
+
+/// The timer and any folded transport actions must share the same scroller.
+pub(super) fn song_popup_body(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    use egui::Key;
     menu_body(ui, crate::preset::active().app.menu_look.min_px);
-    song_actions(ui, t, album, liked, remove, queued, acts);
+    let height = (ui.ctx().content_rect().height() - 40.0).max(64.0);
+    // Spatial focus navigation skips clipped items. Walk the actual enabled
+    // rows of this popup instead, including optional actions and submenus.
+    let child_open = egui::containers::menu::MenuState::from_ui(ui, |state, _| state.open_item.is_some());
+    let key = if child_open { None } else {
+        ui.input_mut(|input| [Key::ArrowDown, Key::ArrowUp, Key::Home, Key::End]
+            .into_iter().find(|&k| input.consume_key(egui::Modifiers::NONE, k)))
+    };
+    super::pages::dropdown_list(ui, height, |ui| {
+        let Some(key) = key else { return add(ui) };
+        let id = ui.layer_id().id.with("song-menu-rows");
+        ui.data_mut(|d| d.insert_temp(id, true));
+        add(ui);
+        let rows = ui.data_mut(|d| {
+            d.remove::<bool>(id);
+            d.remove_temp::<Vec<(egui::Id, Rect)>>(id).unwrap_or_default()
+        });
+        if rows.is_empty() {
+            return;
+        }
+        let current = ui.memory(|m| rows.iter().position(|(id, _)| m.has_focus(*id)));
+        let last = rows.len() - 1;
+        let index = match key {
+            Key::Home => 0,
+            Key::End => last,
+            Key::ArrowUp => current.and_then(|i| i.checked_sub(1)).unwrap_or(last),
+            _ => current.map_or(0, |i| (i + 1) % rows.len()),
+        };
+        ui.memory_mut(|m| {
+            m.move_focus(egui::FocusDirection::None);
+            m.request_focus(rows[index].0);
+        });
+        ui.scroll_to_rect(rows[index].1, None);
+        ui.ctx().request_repaint();
+    });
+}
+
+pub(super) fn menu_focus(ui: &Ui, response: &Response) -> bool {
+    if response.enabled() {
+        let id = ui.layer_id().id.with("song-menu-rows");
+        ui.data_mut(|d| {
+            if d.get_temp::<bool>(id) == Some(true) {
+                d.get_temp_mut_or_default::<Vec<(egui::Id, Rect)>>(id).push((response.id, response.rect));
+            }
+        });
+    }
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
+    ui.memory(|m| m.has_focus(response.id))
 }
 
 /// The song menu's items, for menus that add their own (now playing's options).
@@ -2518,7 +2605,7 @@ pub(super) fn track_row_with_look(
     let title_col = if dimmed || o.hidden {
         theme::with_alpha(theme::text_dim(), opacity)
     } else if o.current {
-        if theme::light() { theme::deepen(o.accent, row_bg, 4.5) } else { o.accent }
+        theme::playing_title(o.accent, row_bg, theme::light())
     } else {
         theme::text()
     };

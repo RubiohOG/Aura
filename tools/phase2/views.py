@@ -23,7 +23,20 @@ SONGS = ["Afterglow", "Low Tide", "Haze", "Nocturne", "Night Drive", "Higher", "
          "Before You Go", "Eclipse", "Let Go", "Velvet", "Blue Hour", "Stillness", "Drift", "Bloom", "Golden",
          "Half Awake", "Silver Line", "Daybreak"]
 START = check.PLAY + "3.2:k:q;3.6:r:1472,960;4.3:m:7,600;"
+SHORT = check.PLAY + "3.2:k:q;3.6:r:760,480;4.3:m:7,343;"
 SCRIPTS = {
+    "menus": SHORT + "4.5:visit:sample-playlist;5.5:s:playlist-bar;5.9:c:254,418;6.1:m:15,350;6.5:s:playlist-menu;"
+                     "6.8:k:End;7.5:s:playlist-timer;8:k:Escape;8.5:k:Escape;9.4:c:721,350;9.9:m:15,340;"
+                     "10.3:s:playlist-options;10.5:k:ArrowDown;11.1:k:ArrowDown;11.6:s:playlist-focus;"
+                     "11.9:k:End;12.6:s:playlist-info;13:k:Escape;13.4:s:playlist-closed;14:q",
+    "preferences": SHORT + "4.5:visit:sample-settings;5.7:s:settings-small;6.1:c:196,157;7.2:s:settings-preview;"
+                           "7.6:c:344,36;7.9:t:glass;9:s:settings-filter;9.2:k:Escape;9.8:r:1472,960;10.3:k:q;"
+                           "11.6:s:settings-dock;12.1:k:q;12.7:r:760,480;13.7:c:725,35;14.8:s:settings-account;"
+                           "15.1:c:206,247;16:s:settings-advanced;16.5:q",
+    "compact": SHORT + "4.5:visit:sample-downloads;6:s:downloads-small;6.4:visit:sample-search;7.8:s:search-small;"
+                       "8.1:r:1472,960;8.6:visit:sample-library;8.9:m:17,917;10:s:library;10.3:visit:sample-album;"
+                       "11.8:s:album-active;12.3:visit:sample-playlist;13.6:c:305,351;14.2:c:288,416;14.6:c:286,474;"
+                       "15:s:playlist-selected;15.4:m:644,493;15.6:w:36;16.3:m:17,917;16.8:s:playlist-end;17.5:q",
     "actions": START + "4.5:visit:sample-albums;5.5:c:1438,158;6.4:s:list;6.8:c:1105,159;7.4:t:gold;8.2:s:filter;"
                        "8.5:k:Escape;9:visit:sample-search;10:c:526,153;11:s:results;11.3:c:286,100;12.1:s:back;"
                        "12.5:visit:sample-playlist;13.7:c:305,351;14.8:s:selection;15:k:Escape;15.8:s:clear;16.3:q",
@@ -94,6 +107,10 @@ def catalog(port, index, custom, long):
 
 
 def verify(name, snapshots):
+    if name in {"menus", "preferences", "compact"}:
+        progress = [s["progress"] for s in snapshots.values()]
+        if not progress or progress[-1] <= progress[0]:
+            raise RuntimeError(f"No playback progress during {name}")
     # The signal is the real playback and page state at the rendered frame.
     for shot, s in snapshots.items():
         if not (s["custom"] and s["adaptive"] and s["reduce_motion"] and s["immersive"]) or s["failed"]:
@@ -112,6 +129,8 @@ def verify(name, snapshots):
                      "selection": "playlist", "clear": "playlist"}[shot]
         if s["route"] != route:
             raise RuntimeError(f"{shot} opened {s['route']} instead of {route}")
+        if name == "preferences" and not s["settings"]:
+            raise RuntimeError(f"Settings closed at {shot}")
 
 
 def main():
