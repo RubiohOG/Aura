@@ -14,6 +14,9 @@ use eframe::glow::{self, HasContext};
 
 use crate::art::{Art, SIZE};
 
+mod bar_probe;
+pub(crate) use bar_probe::{inspect_bar, install_bar_probe};
+
 const FRAGMENT: &str = r#"
 precision highp float;
 uniform sampler2D u_a;
@@ -1026,14 +1029,24 @@ fn frost_with(painter: &egui::Painter, rect: egui::Rect, f: Frost, bright: f32, 
     if f.opacity <= 0.0 || f.look[0] <= 0.0 || !glass_ready() {
         return;
     }
+    let probe = (edges.backdrop.is_some() && inspect_bar(painter.ctx())).then(bar_probe::Probe::default);
+    let result = probe.clone();
     let cb = eframe::egui_glow::CallbackFn::new(move |info, painter| {
         let gl = painter.gl();
         let Some(lock) = GLASS.get() else { return };
         let mut guard = lock.lock().unwrap();
         let Some(g) = guard.as_mut() else { return };
+        let mut edges = edges;
+        if let Some(result) = &result {
+            edges.backdrop = edges.backdrop.and_then(|id| result.key(id, &info));
+        }
         unsafe { draw_frost(gl, g, &info, f, bright, edges) };
     });
-    painter.add(egui::PaintCallback { rect, callback: Arc::new(cb) });
+    let callback = egui::PaintCallback { rect, callback: Arc::new(cb) };
+    if let Some(probe) = probe {
+        probe.register(painter.ctx(), &callback, f.look[0]);
+    }
+    painter.add(callback);
 }
 
 /// The part of `vp` inside `clip` and the screen, as left, bottom, right, top pixels (GL's,
@@ -1094,6 +1107,13 @@ fn blur_rows(old_size: [i32; 2], old_rows: i32, size: [i32; 2], top: i32, bottom
     if old_size == size { old_rows.max(needed) } else { needed }
 }
 
+fn blur_levels(sigma: f32) -> (usize, f32) {
+    // Each level about doubles the blur. The sample distance covers what's in between.
+    let n = ((sigma / 1.5).log2().ceil() as i32).clamp(1, LEVELS as i32 - 1) as usize;
+    let offset = (sigma / (1.5 * (1u32 << (n - 1)) as f32)).clamp(0.6, 2.0);
+    (n, offset)
+}
+
 unsafe fn draw_frost(gl: &glow::Context, g: &mut GlassGl, info: &egui::PaintCallbackInfo, f: Frost, bright: f32, edges: Edges) {
     unsafe {
         let [sw, sh] = info.screen_size_px.map(|v| v as i32);
@@ -1107,9 +1127,7 @@ unsafe fn draw_frost(gl: &glow::Context, g: &mut GlassGl, info: &egui::PaintCall
         let clip = info.clip_rect_in_pixels();
         let Some([cl, cb, cr, ct]) = visible_px(&vp, &clip, [sw, sh]) else { return };
         let sigma = (f.look[0] * info.pixels_per_point).max(1.0);
-        // Each level about doubles the blur; the sample distance covers what's in between.
-        let n = ((sigma / 1.5).log2().ceil() as i32).clamp(1, LEVELS as i32 - 1) as usize;
-        let offset = (sigma / (1.5 * (1u32 << (n - 1)) as f32)).clamp(0.6, 2.0);
+        let (n, offset) = blur_levels(sigma);
         let pad = if edges.contained { 0 } else { blur_reach(n, offset) };
         // The region to read, with room around it so its edges have something to blur with,
         // on a grid so every level lines up. Only around what can show: a panel half

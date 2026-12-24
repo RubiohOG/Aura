@@ -107,7 +107,14 @@ pub(super) fn reflection(app: &App, ui: &Ui, rect: Rect, radius: f32) -> Arc<egu
 /// Cache only a settled page. When the backdrop moves (including while the
 /// user has stopped interacting), every frame must sample its current pixels.
 pub(super) fn backdrop(app: &App, ui: &Ui, now: f64) -> Option<Id> {
-    let active = ui.input(|input| !input.events.is_empty() || input.pointer.any_down() || input.smooth_scroll_delta != egui::Vec2::ZERO);
+    // Pointer motion can be harmless, but only the final paint order can
+    // establish that. All other interactions still take the live path.
+    let inspect = crate::shader::inspect_bar(ui.ctx());
+    let active = ui.input(|input| {
+        input.pointer.any_down()
+            || input.smooth_scroll_delta != egui::Vec2::ZERO
+            || input.events.iter().any(|e| !inspect || !matches!(e, egui::Event::PointerMoved(_) | egui::Event::MouseMoved(_)))
+    });
     let busy = active
         || app.np_open
         || app.art_blend < 1.0

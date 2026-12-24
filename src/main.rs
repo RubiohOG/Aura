@@ -352,6 +352,7 @@ fn main() -> eframe::Result {
             let shader = std::env::var_os("YTM_NO_SHADER").is_none();
             if let Some(gl) = &cc.gl {
                 shader::install_glass(gl);
+                shader::install_bar_probe(&ctx);
             }
             let bg = match (&cc.gl, &cc.wgpu_render_state) {
                 (Some(gl), _) if shader => shader::Background::new(gl).map_err(|e| log::warn!("background shader unavailable: {e:#}")).ok(),
