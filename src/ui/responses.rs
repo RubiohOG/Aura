@@ -573,6 +573,9 @@ impl App {
                 self.suggested.on_resp(&id, generation, epoch, self.backend.api().epoch(), batch, now);
             }
             Resp::ArtistPicture { id, pic } => {
+                if let (Some(picks), Some(photo)) = (&mut self.discover.explore, &pic) {
+                    picks.portrait(&id, &photo.url);
+                }
                 self.artist_pics.insert(id, pic);
             }
             Resp::Segments { video_id, segments } => {

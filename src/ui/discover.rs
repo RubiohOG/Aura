@@ -109,6 +109,15 @@ fn from_card(c: &Card) -> Option<Artist> {
 }
 
 const ARTIST_LIMIT: usize = 5;
+const RECENT_LIMIT: usize = 7;
+
+// Keep a release cover for its first credit only. True portraits always win.
+fn unique_art(thumbs: &[Thumb], used: &mut HashSet<String>) -> bool {
+    crate::model::pick(thumbs, 256).is_some_and(|url| {
+        let key = url.split_once("=w").map_or(url, |(base, _)| base);
+        !key.is_empty() && used.insert(key.to_owned())
+    })
+}
 
 #[derive(Default)]
 struct ArtistGroups {
@@ -167,14 +176,46 @@ fn ranked(recent: &[Track], plays: &HashMap<String, u32>) -> Vec<Artist> {
 fn groups(recent: &[Track], plays: &HashMap<String, u32>, followed: &[Card], suggestions: &[Artist]) -> ArtistGroups {
     let mut usual = ranked(recent, plays);
     let heard = usual.len();
-    let mut used: HashSet<_> = usual.iter().map(|a| a.id.clone()).collect();
-    let subs: Vec<_> = followed.iter().filter(|c| matches!(c.target, Target::Artist(_))).filter_map(from_card).collect();
-    usual.extend(subs.iter().filter(|a| used.insert(a.id.clone())).take(ARTIST_LIMIT - heard).cloned());
-    let mut recommended: Vec<_> = suggestions.iter().filter(|a| used.insert(a.id.clone())).take(ARTIST_LIMIT).cloned().collect();
+    let mut known: HashSet<_> = recent.iter().flat_map(|t| t.artists.iter().filter_map(|a| a.id.as_deref())).collect();
+    for card in followed {
+        if let Target::Artist(id) = &card.target {
+            known.insert(id.as_str());
+            if usual.len() < ARTIST_LIMIT && !usual.iter().any(|a| a.id == *id) && let Some(a) = from_card(card) {
+                usual.push(a);
+            }
+        }
+    }
+
+    // Keep two familiar suggestions and three discoveries when possible.
+    // Either pool can fill the other one's gaps. Preserve the feed's order.
+    let mut familiar = Vec::<usize>::new();
+    let mut fresh = Vec::<usize>::new();
+    for (index, artist) in suggestions.iter().enumerate() {
+        let pool = if known.contains(artist.id.as_str()) { &mut familiar } else { &mut fresh };
+        if pool.len() < ARTIST_LIMIT && !usual.iter().any(|a| a.id == artist.id)
+            && !pool.iter().any(|&i| suggestions[i].id == artist.id)
+        {
+            pool.push(index);
+        }
+        if familiar.len() == ARTIST_LIMIT && fresh.len() == ARTIST_LIMIT {
+            break;
+        }
+    }
+    familiar.truncate((ARTIST_LIMIT / 2).max(ARTIST_LIMIT - fresh.len()));
+    fresh.truncate(ARTIST_LIMIT - familiar.len());
+    fresh.extend(familiar);
+    fresh.sort_unstable();
+    let mut recommended: Vec<_> = fresh.into_iter().map(|i| suggestions[i].clone()).collect();
+    let mut art = HashSet::new();
     for a in usual.iter_mut().chain(&mut recommended).filter(|a| !a.portrait) {
-        if let Some(photo) = subs.iter().chain(suggestions).find(|b| b.id == a.id && b.portrait) {
-            a.thumbs.clone_from(&photo.thumbs);
+        let portrait = followed.iter().find(|c| matches!(&c.target, Target::Artist(id) if *id == a.id) && !c.thumbs.is_empty())
+            .map(|c| &c.thumbs)
+            .or_else(|| suggestions.iter().find(|b| b.id == a.id && b.portrait).map(|b| &b.thumbs));
+        if let Some(thumbs) = portrait {
+            a.thumbs.clone_from(thumbs);
             a.portrait = true;
+        } else if !unique_art(&a.thumbs, &mut art) {
+            a.thumbs.clear();
         }
     }
     ArtistGroups { usual, recommended, heard }
@@ -194,7 +235,7 @@ fn unique(tracks: &[Track], hide: bool) -> Vec<Track> {
     tracks
         .iter()
         .filter(|t| !(hide && t.explicit) && !t.id.is_empty() && ids.insert(&t.id))
-        .take(5)
+        .take(RECENT_LIMIT)
         .cloned()
         .collect()
 }
@@ -366,6 +407,7 @@ struct Layout {
     split: bool,
     columns: usize,
     cover: f32,
+    song_count: usize,
     song_height: f32,
     artist_columns: usize,
     artist_width: f32,
@@ -388,14 +430,19 @@ impl Layout {
         };
         let cover = ((shelf + COVER_GAP) / columns as f32 - COVER_GAP).max(0.0);
         // Don't stretch a partial history across the height of two rows of releases.
-        let song_height = if split && tracks == 5 && albums > columns {
-            ((2.0 * (cover + CAPTION) + COVER_GAP - 4.0 * SONG_GAP) / 5.0).max(row_height)
+        let two_rows = split && albums > columns;
+        let height = 2.0 * (cover + CAPTION) + COVER_GAP;
+        // Add real history entries on wide screens before stretching the rows.
+        let capacity = ((height + SONG_GAP) / (row_height.max(82.0) + SONG_GAP)).floor() as usize;
+        let song_count = tracks.min(if two_rows { capacity.clamp(5, RECENT_LIMIT) } else { 5 });
+        let song_height = if two_rows && song_count >= 5 {
+            ((height + SONG_GAP) / song_count as f32 - SONG_GAP).max(row_height)
         } else {
             row_height
         };
         let artist_columns = if artists > 1 && half >= 210.0 { 2 } else { 1 };
         let artist_width = if artist_columns == 2 { half } else { width };
-        Self { split, columns, cover, song_height, artist_columns, artist_width }
+        Self { split, columns, cover, song_count, song_height, artist_columns, artist_width }
     }
 }
 
@@ -446,7 +493,11 @@ fn artist(ui: &Ui, r: Rect, a: &Artist, photo: Option<&str>, following: bool) ->
     let portrait = photo.map(|url| [Thumb { url: url.to_owned(), width: 544, height: 544 }]);
     let thumbs = portrait.as_ref().map_or(a.thumbs.as_slice(), |v| v.as_slice());
     let avatar = Rect::from_center_size(r.left_center() + vec2(35.0, 0.0), vec2(44.0, 44.0));
-    widgets::paint_cover(ui, avatar, thumbs, 22.0, 1.0);
+    if thumbs.is_empty() {
+        widgets::artist_initials(ui, avatar, &a.name);
+    } else {
+        widgets::paint_cover(ui, avatar, thumbs, 22.0, 1.0);
+    }
     ui.painter().circle_stroke(avatar.center(), 22.0, (1.0, theme::glass(0.16)));
     let size = if r.width() < 270.0 { 15.0 } else { 18.0 };
     let width = (r.width() - 107.0).max(0.0);
@@ -553,7 +604,8 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, now: f64) -> bool {
         );
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = SONG_GAP;
-            for (i, t) in s.tracks.iter().enumerate() {
+            let visible = &s.tracks[..layout.song_count];
+            for (i, t) in visible.iter().enumerate() {
                 let available = !(local || app.offline) || crate::downloads::is_listed(t);
                 let mut opts = rows.opts(&app.liked, t, None, false);
                 opts.plays_col = false;
@@ -561,7 +613,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, now: f64) -> bool {
                 if !available {
                     resp.on_disabled_hover_text(crate::tr!("rubioh-offline"));
                 } else if widgets::row_activated(ui, &resp, rows.transfer_pick) {
-                    let mut queue = s.tracks.clone();
+                    let mut queue = visible.to_vec();
                     let mut index = i;
                     if local || app.offline {
                         index = queue[..i].iter().filter(|t| crate::downloads::is_listed(t)).count();
@@ -679,6 +731,17 @@ mod tests {
     }
 
     #[test]
+    fn wide_history_uses_real_tracks_and_keeps_the_release_grid_aligned() {
+        for (width, tracks, expected) in [(965.0, 7, 5), (1360.0, 7, 6), (1644.0, 7, 7), (1644.0, 6, 6)] {
+            let grid = Layout::new(width, tracks, 6, 2, 56.0);
+            assert_eq!(grid.song_count, expected);
+            let height = (grid.song_height + SONG_GAP) * expected as f32 - SONG_GAP;
+            assert!((height - (2.0 * (grid.cover + CAPTION) + COVER_GAP)).abs() < 0.01);
+        }
+        assert_eq!(Layout::new(700.0, 7, 6, 2, 56.0).song_count, 5);
+    }
+
+    #[test]
     fn a_docked_panel_keeps_the_covers_readable() {
         for (width, columns, artists) in [(835.0, 3, 2), (624.0, 3, 2), (460.0, 3, 2), (400.0, 2, 1), (250.0, 1, 1)] {
             let grid = Layout::new(width, 5, 6, 2, 56.0);
@@ -736,6 +799,16 @@ mod tests {
         assert_eq!(ids(&chosen.usual), ["a", "b", "c", "d", "e"]);
         assert_eq!(chosen.heard, 5);
         assert_eq!(ids(&chosen.recommended), ["f", "g", "h", "i", "j"]);
+    }
+
+    #[test]
+    fn suggestions_balance_both_pools_and_fill_from_either_side() {
+        let recent = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"].map(song);
+        let suggestions = ["f", "g", "h", "i", "j", "k", "l", "m"].map(|id| from_card(&artist(id)).unwrap());
+        let pick = |limit| groups(&recent, &HashMap::new(), &[], &suggestions[..limit]);
+        assert_eq!(ids(&pick(8).recommended), ["f", "g", "k", "l", "m"]);
+        assert_eq!(ids(&pick(6).recommended), ["f", "g", "h", "i", "k"]);
+        assert_eq!(ids(&pick(5).recommended), ["f", "g", "h", "i", "j"]);
     }
 
     #[test]
@@ -841,7 +914,7 @@ mod tests {
         songs[2].explicit = true;
         assert_eq!(
             unique(&songs, true).into_iter().map(|t| t.id).collect::<Vec<_>>(),
-            ["a", "b", "d", "e", "f"]
+            ["a", "b", "d", "e", "f", "g"]
         );
         assert_eq!(unique(&songs, false)[2].id, "c");
     }

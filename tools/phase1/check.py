@@ -116,7 +116,8 @@ def sample(directory, index, mode):
         return dict(title=a["name"] if artist else t["title"], subtitle=a["name"],
                     thumbs=t["thumbs"], target=target, links=[a], round=artist)
 
-    recent = songs[1:4] if mode == "following" else songs[1:6]
+    # Exercise the wide desktop layout without changing the benchmark fixture.
+    recent = songs[1:4] if mode == "following" else songs[1:8] if mode == "grid" else songs[1:6]
     followed = [card(s, True) for s in songs[3:6]] if mode == "following" else []
     data = dict(recent=recent, followed=followed, artists=[card(s, True) for s in songs[:10]],
                 albums=[card(s) for s in songs[6:12]])

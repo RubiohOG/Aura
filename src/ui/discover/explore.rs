@@ -8,10 +8,18 @@ pub(in crate::ui) struct Picks {
     pub playlists: Vec<Card>,
     pub artists: Vec<Card>,
     hidden: bool,
-    needs_portrait: bool,
+    credits: HashSet<String>,
 }
 
 impl Picks {
+    pub(in crate::ui) fn portrait(&mut self, id: &str, url: &str) {
+        if self.credits.remove(id)
+            && let Some(card) = self.artists.iter_mut().find(|c| matches!(&c.target, Target::Artist(key) if key == id))
+        {
+            card.thumbs = vec![Thumb { url: url.into(), width: 544, height: 544 }];
+        }
+    }
+
     fn needs_more(&self, pages: u8) -> bool {
         pages < 2 && (self.mixes.len() < 6 || self.artists.len() < 8)
     }
@@ -26,31 +34,26 @@ pub(in crate::ui) fn prepare(app: &mut App, ui: &Ui, now: f64) {
     if d.explore.as_ref().is_none_or(|p| p.hidden != app.hide_explicit) {
         let recent = if app.hide_explicit && d.fallback { &[][..] } else { &d.recent };
         let followed = app.library.as_ref().map_or(&[][..], |l| l.artists.as_slice());
-        d.explore = Some(select(&home.shelves, followed, recent, &app.hidden_home, app.hide_explicit));
+        let mut picks = select(&home.shelves, followed, recent, &app.hidden_home, app.hide_explicit);
+        for id in picks.credits.clone() {
+            if let Some(Some(pic)) = app.artist_pics.get(&id) {
+                picks.portrait(&id, &pic.url);
+            }
+        }
+        d.explore = Some(picks);
     }
     let Some(picks) = &mut d.explore else { return };
     // A recommendation can come from an album credit. Only look up the
     // featured portrait, sharing the request and its result with Discover.
-    if picks.needs_portrait
+    if app.logged_in && !app.offline
         && ui.available_width() >= 735.0
         && (!picks.mixes.is_empty() || !picks.playlists.is_empty())
-        && let Some(card) = picks.artists.first_mut()
+        && let Some(card) = picks.artists.first()
         && let Target::Artist(id) = &card.target
+        && picks.credits.contains(id) && !app.artist_pics.contains_key(id)
     {
-        if let Some(Some(pic)) = app.artist_pics.get(id) {
-            card.thumbs = vec![Thumb {
-                url: pic.url.clone(),
-                width: 544,
-                height: 544,
-            }];
-            picks.needs_portrait = false;
-        } else if app.logged_in && !app.offline && !app.artist_pics.contains_key(id) {
-            app.artist_pics.insert(id.clone(), None);
-            app.backend.request(Req::ArtistPicture {
-                id: id.clone(),
-                name: card.title.clone(),
-            });
-        }
+        app.artist_pics.insert(id.clone(), None);
+        app.backend.request(Req::ArtistPicture { id: id.clone(), name: card.title.clone() });
     }
 
     // The first Home response can contain only Listen again and Quick picks.
@@ -86,6 +89,7 @@ struct Candidate<'a> {
 #[derive(Default)]
 struct Pool<'a> {
     known: HashSet<&'a str>,
+    collaborators: HashSet<&'a str>,
     candidates: Vec<Candidate<'a>>,
 }
 
@@ -104,8 +108,12 @@ impl<'a> Pool<'a> {
     }
 
     fn credits(&mut self, links: &'a [Link], thumbs: &'a [Thumb], own: bool) {
+        let related = !own && links.iter().filter_map(|a| a.id.as_deref()).any(|id| self.known.contains(id));
         for link in links {
             if let Some(id) = &link.id {
+                if related {
+                    self.collaborators.insert(id);
+                }
                 self.add(id, &link.name, thumbs, own, false);
             }
         }
@@ -171,23 +179,24 @@ fn select(shelves: &[Shelf], followed: &[Card], recent: &[Track], hidden: &[Stri
         }
     }
 
-    // A real artist card takes precedence over album artwork. Keep feed order
-    // within each group and wait until every Listen again shelf is accounted for.
-    pool.candidates.sort_by_key(|a| !a.portrait);
-    let mut artists = pool.candidates.into_iter().filter(|a| pool.known.insert(a.id)).peekable();
-    picks.needs_portrait = artists.peek().is_some_and(|a| !a.portrait);
-    picks.artists = artists
-        .take(16)
-        .map(|a| Card {
+    // Surface new collaborators of known artists. Prefer portraits over
+    // release art and keep the service's order within each group.
+    pool.candidates.sort_by_key(|a| (!pool.collaborators.contains(a.id), !a.portrait, a.thumbs.is_empty()));
+    let mut used = HashSet::new();
+    for a in pool.candidates.into_iter().filter(|a| pool.known.insert(a.id)).take(16) {
+        if !a.portrait {
+            picks.credits.insert(a.id.into());
+        }
+        picks.artists.push(Card {
             title: a.name.into(),
             subtitle: String::new(),
-            thumbs: a.thumbs.to_vec(),
+            thumbs: if a.portrait || super::unique_art(a.thumbs, &mut used) { a.thumbs.to_vec() } else { vec![] },
             target: Target::Artist(a.id.into()),
             round: true,
             links: vec![],
             album: None,
-        })
-        .collect();
+        });
+    }
     picks
 }
 
@@ -267,6 +276,23 @@ mod tests {
         assert_eq!(picks.artists[0].target, Target::Artist("new".into()));
         assert_eq!(picks.artists[0].thumbs[0].url, "portrait");
         assert!(picks.artists[0].round);
+    }
+
+    #[test]
+    fn shared_release_favors_new_collaborators_without_repeating_the_cover() {
+        let mut unrelated = card("other", Target::Artist);
+        unrelated.thumbs.push(Thumb { url: "photo".into(), width: 256, height: 256 });
+        let mut release = card("album", Target::Album);
+        release.links = ["known", "first", "second"].into_iter().flat_map(|id| track(id).artists).collect();
+        release.thumbs.push(Thumb { url: "shared".into(), width: 256, height: 256 });
+        let mut picks = select(&[shelf(vec![unrelated, release])], &[], &[track("known")], &[], false);
+        assert_eq!(picks.artists.iter().map(|a| a.title.as_str()).collect::<Vec<_>>(), ["first", "second", "other"]);
+        assert_eq!(picks.artists[0].thumbs[0].url, "shared");
+        assert!(picks.artists[1].thumbs.is_empty());
+        picks.portrait("second", "cached");
+        picks.portrait("other", "unused");
+        assert_eq!(picks.artists[1].thumbs[0].url, "cached");
+        assert_eq!(picks.artists[2].thumbs[0].url, "photo");
     }
 
     #[test]
