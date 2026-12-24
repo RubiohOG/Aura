@@ -1,5 +1,9 @@
 # Aura releases for macOS
 
+## 0.6.0 Beta 2 candidate
+
+The [Mac review and measurements](beta-2-macos.md) cover the local `0.6.0-beta.2` build (`0.6.0b2`). The first beta remains the published version.
+
 ## 0.6.0 Beta
 
 The first Aura source release consolidates the Mac interface, player modes, Premium handling, encrypted session storage, and the test tools used during development. The public release contains no personal profile or development signing identity.
