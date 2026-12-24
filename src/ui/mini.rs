@@ -1990,15 +1990,7 @@ fn pill_row(app: &mut App, ui: &mut Ui, rect: Rect, reveal: f32, toast: Option<S
     let status = app.audio.status.clone();
     let total = song_length(app, track);
     let frac = if total > 0.0 { (status.position_smooth().as_secs_f32() / total).clamp(0.0, 1.0) } else { 0.0 };
-    ui.painter().circle_stroke(c, RING_RADIUS, egui::Stroke::new(2.0, theme::glass(0.2)));
-    if frac > 0.0 {
-        let steps = ((frac * 64.0).ceil() as usize).max(2);
-        let pts = (0..=steps).map(|i| {
-            let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * frac * i as f32 / steps as f32;
-            c + vec2(a.cos(), a.sin()) * RING_RADIUS
-        });
-        ui.painter().add(egui::Shape::Path(egui::epaint::PathShape::line(pts.collect(), egui::epaint::PathStroke::new(2.0, app.accent_color()))));
-    }
+    widgets::progress_ring(ui, c, RING_RADIUS, frac, app.accent_color());
     let art = Rect::from_center_size(c, Vec2::splat(32.0));
     match track {
         Some(t) => cover(ui, "mini-round", art, t, 16.0),
@@ -2227,7 +2219,12 @@ fn pill_lyrics(app: &mut App, ui: &mut Ui, area: Rect, clip: Rect, now: f64) {
         app.mini.pill_lyric_h = 0.0;
     }
     let target_h = if app.mini.pill_lyric_h > 0.0 { (app.mini.pill_lyric_h + 12.0).min(area.height()) } else { area.height() };
-    let band_h = ui.ctx().animate_value_with_time(egui::Id::unique(("pill-lyric-band", key)), target_h, 0.2);
+    let line_sync = lyrics.sync == crate::lyrics::Sync::Line;
+    let band_h = if line_sync {
+        area.height()
+    } else {
+        ui.ctx().animate_value_with_time(egui::Id::unique(("pill-lyric-band", key)), target_h, 0.2)
+    };
     let band = Rect::from_center_size(area.center(), vec2(area.width(), band_h));
     let mut line_ui = ui.new_child(egui::UiBuilder::new().max_rect(area));
     line_ui.set_clip_rect(band.intersect(area).intersect(clip));
@@ -2264,7 +2261,8 @@ fn pill_lyrics(app: &mut App, ui: &mut Ui, area: Rect, clip: Rect, now: f64) {
         copy_menu: false,
     };
     let mut view = std::mem::take(&mut app.mini.pill_lyric_view);
-    let out = view.show(&mut line_ui, frame);
+    let speed = (line_sync && app.calm_mini(ui.ctx())).then(|| f64::from(app.audio.status.speed()));
+    let out = view.show_paced(&mut line_ui, frame, speed);
     app.mini.pill_lyric_view = view;
     if out.active_h > 0.0 {
         app.mini.pill_lyric_h = out.active_h;

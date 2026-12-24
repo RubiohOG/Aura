@@ -2836,7 +2836,12 @@ impl eframe::App for App {
             pace::repaint_after(ctx, gap);
         } else if playing && self.calm_mini(ctx) {
             pace::repaint_after(ctx, mini::progress_gap(self, ctx));
-        } else if playing && (self.calm_browse(ctx) || (!self.np_open && !self.mini.busy() && !widgets::equalizer_shown(ctx) && !shell::browse_moves(self))) {
+        } else if playing && self.calm_browse(ctx) {
+            // The bar schedules its own pixel and clock deadlines as it paints.
+            // Keep the equalizer cadence even when it first enters the viewport.
+            let idle = cfg!(target_os = "macos") && !widgets::equalizer_shown(ctx) && !egui::Popup::is_any_open(ctx);
+            pace::repaint_after(ctx, Duration::from_millis(if idle { 200 } else { 100 }));
+        } else if playing && !self.np_open && !self.mini.busy() && !widgets::equalizer_shown(ctx) && !shell::browse_moves(self) {
             // Browsing with nothing moving but the progress line and the time: the line
             // moves a few pixels a second, about one a frame at 10 fps.
             pace::repaint_after(ctx, Duration::from_millis(100));

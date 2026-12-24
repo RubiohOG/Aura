@@ -1661,7 +1661,7 @@ impl View {
             if st.exit.is_some_and(|e| f.now - e > (cfg.exit_fade.0 + cfg.exit_fade.1).max(cfg.scale_secs).max(cfg.line_exit.map_or(0.0, |x| x[1] as f64))) {
                 st.exit = None;
             }
-            animating |= st.exit.is_some();
+            animating |= st.exit.is_some() && !(f.own.follow && f.own.active_row && !richsync);
         }
 
         // ---- scrolling
@@ -1682,8 +1682,11 @@ impl View {
         } else {
             self.soft_h = 0.0;
         }
-        let scroll_time = t + cfg.scroll_offset;
         let user = f.now < self.user_until;
+        // The narrow pill has no room to carry two lines through one another.
+        // Switch at the lyric boundary and retain the normal ink transition.
+        let pill = f.own.follow && f.own.active_row && !richsync && !user;
+        let scroll_time = if pill { t } else { t + cfg.scroll_offset };
         let mut active = std::mem::take(&mut self.active_scratch);
         active.clear();
         // Leaving reader scrolling (the button, or the timeout) returns to the current line now.
@@ -1734,7 +1737,10 @@ impl View {
         // The pill's window moves on to a row once it is lit, not ahead of the highlight,
         // so the row still being sung isn't scrolled out of it. A line that fits the
         // pill whole (two rows, say) stays whole instead, with no row half cut off.
-        let follow_y = |i: usize| if fits(layout.blocks[i].height) { 0.0 } else { row_y(i, t).unwrap_or(0.0) };
+        let follow_y = |i: usize| {
+            let y = if fits(layout.blocks[i].height) { 0.0 } else { row_y(i, t).unwrap_or(0.0) };
+            if pill { (y / line_h).floor() * line_h } else { y }
+        };
         // The pill follows the sung row so the active part stays in the middle of its
         // window; the bigger views keep the whole line centred.
         let follow_line = if f.own.follow { active.iter().copied().rev().find(|&i| layout.blocks[i].start <= scroll_time) } else { None };
@@ -1807,7 +1813,8 @@ impl View {
             } else {
                 top.clamp(0.0, max_scroll)
             };
-            if !self.scroll_set {
+            if !self.scroll_set || pill {
+                self.scrolls.clear();
                 self.scroll_top = top;
                 self.scroll_set = true;
             } else if (top - self.scroll_top).abs() > 2.0 {
@@ -1863,7 +1870,11 @@ impl View {
         self.scrolls.retain(|a| f.now - a.start < 2.0);
         // Keep scroll history for off-screen rows. The visible rows often finish
         // well before that history expires. A tall verse can still turn a page.
-        animating |= if paced { page.is_some() } else { !self.scrolls.is_empty() };
+        animating |= if paced {
+            page.is_some_and(|(i, _)| !pill || !fits(layout.blocks[i].height))
+        } else {
+            !self.scrolls.is_empty()
+        };
         for s in &mut self.shifts {
             s.retain(|a| f.now - a.start < DECO_ENTRY);
             animating |= !s.is_empty();
@@ -1893,6 +1904,9 @@ impl View {
         let first_shape = ctx.graphics(|g| g.get(painter.layer_id()).map_or(ShapeIdx(0), |l| l.next_idx()));
         let scroll_ease = if f.quick_scroll { SCROLL_EASE } else { cfg.scroll_ease };
         for (i, b) in layout.blocks.iter().enumerate() {
+            if pill && !user && !credits_focused && follow_line.is_some_and(|line| line != i) {
+                continue;
+            }
             let mut dy = 0.0;
             let mut scrolling = false;
             for a in &self.scrolls {
@@ -2224,13 +2238,14 @@ impl View {
                     }
                     // What the image shows besides the radius and scale `blurred_line` checks: the
                     // line's wrap and text size, and the alpha baked into it, in steps.
-                    let line_key = hash((image_key, ((dim * 64.0).round() / 64.0).to_bits(), ppp.to_bits()));
+                    let deco_dim = if on { 1.0 } else { dim };
+                    let line_key = hash((image_key, ((dim * 64.0).round() / 64.0).to_bits(), ppp.to_bits(), on));
                     // One picture, tinted like the line, and one more for each part a theme has
                     // given a colour of its own. Those hold none of the words, so none of the
                     // alpha baked in with them: they're kept as that changes.
                     for (layer, own) in cfg.blur_layers(&b.decos) {
                         let whole = layer == Layer::Line;
-                        let key = (if whole { line_key } else { hash((image_key, ppp.to_bits(), layer)) }, i);
+                        let key = (if whole { line_key } else { hash((line_key, layer)) }, i);
                         // What goes in the image is only gathered when it has to be made.
                         let made = self.glow.cached_line(&ctx, key, r, scale).or_else(|| {
                             let deco_words: Vec<(&Word, f32)> = b
@@ -2249,7 +2264,7 @@ impl View {
                                 .filter_map(|d| match &d.body {
                                     DecoBody::Text(text, font) => {
                                         let g = ctx.fonts_mut(|fv| deco_galley(fv, text.clone(), font.clone(), d.wrap, b.align));
-                                        Some((g, d.rect.min + d.inset, if d.roman { cfg.roman.1 } else { cfg.trans.1 }))
+                                        Some((g, d.rect.min + d.inset, deco_dim * if d.roman { cfg.roman.1 } else { cfg.trans.1 }))
                                     }
                                     DecoBody::Timed { .. } => None,
                                 })
@@ -2292,8 +2307,8 @@ impl View {
                             DecoBody::Timed { words, .. } => words.first().map_or(cfg.deco_unit(true) * ROMAN_REM, |w| w.font.size),
                         };
                         let dxf = Xf { content: xf.content + vec2(0.0, -0.4 * font_size * (1.0 - e)), ..xf };
-                        // Unsung words' alpha hides a decoration only on lines not being sung.
-                        let a = e * opacity * if on { 1.0 } else { (dim / 0.05).min(1.0) };
+                        // Timed romanization already uses the same dimming as the words.
+                        let a = e * opacity * if on || matches!(d.body, DecoBody::Timed { .. }) { 1.0 } else { dim };
                         if d.pill {
                             let r = dxf.rect(d.rect);
                             let radius = (d.radius * scale).min(255.0) as u8;
@@ -4670,6 +4685,9 @@ mod tests {
                         let n = lyrics.lines.len();
                         let f = Frame { lyrics, key: 1, roman: (0..n).map(|_| None).collect(), trans: vec![None; n], roman_only: true, t, playing: true, now, rect, style, accent: Color32::RED, centered: false, own, fullscreen: false, glass_chip: None, quick_scroll: false, soft: false, copy_menu: false };
                         active_h = view.show(ui, f).active_h;
+                        if lyrics.sync == Sync::Line {
+                            assert!(view.scrolls.is_empty(), "line-synced pill should change in place");
+                        }
                     });
                     out.textures_delta.clear();
                     (active_h, view.scroll_top)
@@ -4677,6 +4695,13 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let lyr = |n: i32| Lyrics { lines: vec![line(1000, n)], sync: Sync::Word, provider: crate::lyrics::Provider::BLyricsRich, language: None, songwriters: vec![], unison: None };
+        let phrase = |start| Line { start, dur: 3000, text: format!("line {start}"), ..Line::default() };
+        let synced = Lyrics { lines: vec![phrase(0), phrase(3000)], sync: Sync::Line, ..lyr(1) };
+        let frames = run(&synced, &[1.0, 3.2, 4.0, 1.0]);
+        assert!(frames.iter().all(|&(height, _)| height > 0.0));
+        assert!(frames[1].1 > frames[0].1);
+        assert_eq!(frames[1].1, frames[2].1);
+        assert_eq!(frames[0].1, frames[3].1);
         // The fewest words that wrap onto a second row with the fonts loaded: how many fit a
         // row depends on them, so it's found rather than assumed.
         let two_n = (2..40).find(|&n| run(&lyr(n), &[1.05])[0].0 > line_h * 1.5).expect("the pill never showed a two-row line whole");
