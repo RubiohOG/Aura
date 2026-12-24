@@ -73,11 +73,11 @@ def scenario(out, data, name, recommended=False):
     return args, env
 
 
-def validate(name, log, recommended=False):
+def validate(name, log, recommended=False, frame=None):
     if "testtrack00: playing" not in log or "gl: " not in log:
         raise RuntimeError(f"No playback or GL renderer for {name}")
     if name == "hidden":
-        return
+        return "hidden"
     states = (json.loads(line.split("window-probe ", 1)[1]) for line in log.splitlines() if "window-probe " in line)
     shots = {state["shot"]: state for state in states}
     probe = shots.get("ready")
@@ -120,9 +120,22 @@ def validate(name, log, recommended=False):
         expected["more_home"] = False
     if name == "discover-wide":
         expected.update(panel="closed", width=1450, height=900)
+    if frame is not None:
+        # A locked Mac can omit AppKit's initial visibility notification.
+        # A rendered frame proves drawing, not visibility. Keep those data
+        # separate and reject explicit occlusion, blank frames and minimized UI.
+        import verify
+        width, height = int(probe["width"]), int(probe["height"])
+        if (probe.get("occluded") is True or probe["minimized"] or probe["failed"]
+                or not probe["art"] or probe["volume"] != 0
+                or verify.bright_pixels(frame, width, height, [(0, 0, width, height)])[0] < 30):
+            raise RuntimeError(f"No valid rendered frame for {name}")
+        if probe.get("occluded") is None:
+            expected.pop("occluded", None)
     for key, value in expected.items():
         if probe[key] != value:
             raise RuntimeError(f"{name} expected {key}={value}, got {probe[key]}")
+    return "unknown" if probe.get("occluded") is None else "covered" if probe["occluded"] else "visible"
 
 
 def stats(folder):
@@ -140,7 +153,7 @@ def stats(folder):
                 fps=round(statistics.median(fps), 2) if fps else "")
 
 
-def run(binary, root, data, name, sequence, seconds, recommended=False):
+def run(binary, root, data, name, sequence, seconds, recommended=False, rendered=False):
     folder = root / f"{name}-{sequence}"
     args, env = scenario(folder, data, name, recommended)
     start = time.monotonic()
@@ -156,13 +169,19 @@ def run(binary, root, data, name, sequence, seconds, recommended=False):
             if name in COVERED:
                 cover = subprocess.Popen([str(root/"cover"), str(app.pid), str(seconds + 10)], stdout=log)
             time.sleep(max(0, 15 - (time.monotonic() - start)))
-            validate(name, (folder / "engine.log").read_text(), recommended)
+            visibility = validate(name, (folder / "engine.log").read_text(), recommended,
+                                  folder / "ready.png" if rendered else None)
             if cover is not None and cover.poll() is not None:
                 raise RuntimeError(f"Unable to cover only the off-screen test window ({cover.returncode})")
             sample("sample-0.csv", seconds)
             if cover is not None and cover.poll() is not None:
                 raise RuntimeError("The test window became visible early")
-            return stats(folder)
+            row = stats(folder)
+            if rendered:
+                row["visibility"] = visibility
+                if name != "hidden" and not row["fps"]:
+                    raise RuntimeError(f"No steady frame rate for {name}")
+            return row
         finally:
             if cover is not None and cover.poll() is None:
                 cover.terminate()
@@ -185,7 +204,11 @@ def main():
     parser.add_argument("--seconds", default=120, type=int)
     parser.add_argument("--recommended", action="store_true",
                         help="Enable adaptive glass, immersive player and reduced animations in every profile")
+    parser.add_argument("--rendered", action="store_true",
+                        help="Check captured pixels, allow unknown AppKit visibility and report it separately")
     args = parser.parse_args()
+    if args.rendered and any(name in COVERED or name == "minimized" for name in args.modes):
+        parser.error("Use standard visibility checks for covered or minimized windows")
     if args.recommended and "discover-tint" in args.modes:
         parser.error("The tint comparison requires adaptive glass to be off")
     if args.rounds < 1 or not 1 <= args.seconds <= 420:
@@ -208,7 +231,7 @@ def main():
                 for i in range(args.rounds):
                     start = i % len(args.modes)
                     for mode in args.modes[start:] + args.modes[:start]:
-                        row = run(binary, root, data, mode, i+1, args.seconds, args.recommended)
+                        row = run(binary, root, data, mode, i+1, args.seconds, args.recommended, args.rendered)
                         if writer is None:
                             writer = csv.DictWriter(results, fieldnames=row)
                             writer.writeheader()
