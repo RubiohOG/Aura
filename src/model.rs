@@ -86,7 +86,16 @@ pub struct Track {
 
 impl Track {
     pub fn artist_line(&self) -> String {
-        self.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")
+        self.artist_label().into_owned()
+    }
+
+    /// Rows can use a single artist's name directly on every repaint.
+    pub fn artist_label(&self) -> std::borrow::Cow<'_, str> {
+        match self.artists.as_slice() {
+            [] => "".into(),
+            [one] => one.name.as_str().into(),
+            artists => artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ").into(),
+        }
     }
 
     /// Whether there's a video to show. Saved before `video` was, an official music video
@@ -139,31 +148,31 @@ pub fn ytimg_max(url: &str) -> Option<String> {
 /// Ask Google's image CDN for a specific size (`=w226-h226…` / `=s120` suffixes), so
 /// thumbnails are sharp at the size drawn without downloading huge originals.
 pub fn sized(url: &str, px: u32) -> String {
-    sized_for(url, px, false)
+    sized_for(url, px, false).into_owned()
 }
 
 /// [`sized`], omitting `-p` square cropping when `wide` so landscape images on Google's
 /// host keep their aspect ratio instead of being returned cropped square.
-pub fn sized_for(url: &str, px: u32, wide: bool) -> String {
+pub fn sized_for(url: &str, px: u32, wide: bool) -> std::borrow::Cow<'_, str> {
     if (url.contains("googleusercontent.com") || url.contains("ggpht.com"))
         && let Some(i) = url.rfind('=')
     {
         // A square one that asked to be cropped to fill (`-p`, `-c`; artist photos are
         // often portrait) keeps that unless a widescreen card wants the original frame.
         let crop = !wide && square_crop(&url[i + 1..]);
-        return format!("{}=w{px}-h{px}{}-l90-rj", &url[..i], if crop { "-p" } else { "" });
+        return format!("{}=w{px}-h{px}{}-l90-rj", &url[..i], if crop { "-p" } else { "" }).into();
     }
-    url.to_owned()
+    url.into()
 }
 
 /// Whether image options like `w120-h120-p-l90-rj` or `s120-c-k-no` ask for a square crop.
 fn square_crop(opts: &str) -> bool {
-    let parts: Vec<&str> = opts.split('-').collect();
-    if !parts.iter().any(|p| *p == "p" || *p == "c") {
+    let parts = opts.split('-');
+    if !parts.clone().any(|p| p == "p" || p == "c") {
         return false;
     }
-    let num = |prefix: char| parts.iter().find_map(|p| p.strip_prefix(prefix)?.parse::<u32>().ok());
-    parts.iter().any(|p| p.strip_prefix('s').is_some_and(|n| n.parse::<u32>().is_ok())) || matches!((num('w'), num('h')), (Some(w), Some(h)) if w == h)
+    let num = |prefix: char| parts.clone().find_map(|p| p.strip_prefix(prefix)?.parse::<u32>().ok());
+    num('s').is_some() || matches!((num('w'), num('h')), (Some(w), Some(h)) if w == h)
 }
 
 #[cfg(test)]

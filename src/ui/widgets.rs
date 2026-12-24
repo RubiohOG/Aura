@@ -1,6 +1,9 @@
 //! Reusable, hand-painted widgets. Everything custom-painted gets an accessible name
 //! (`named`), so screen readers and UI Automation can see and invoke it.
 
+use std::borrow::Cow;
+
+use egui::load::{SizedTexture, TextureLoadResult, TexturePoll};
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Response, Sense, Ui, Vec2, pos2, vec2};
 
 use super::Action;
@@ -60,10 +63,9 @@ pub fn ui_base() -> Option<bool> {
 /// with a direction; see [`crate::bidi::job_based`]).
 pub fn galley_based(ui: &Ui, text: &str, font: egui::FontId, color: Color32, width: f32, base: Option<bool>) -> std::sync::Arc<egui::Galley> {
     let width = width.max(10.0);
-    let rtl = base.unwrap_or_else(|| crate::bidi::rtl_base(text));
     let mut job = if !crate::bidi::has_rtl(text) {
         egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color)
-    } else if rtl {
+    } else if base.unwrap_or_else(|| crate::bidi::rtl_base(text)) {
         crate::bidi::job_based(&rtl_fit(ui, text, &font, width), font, color, Some(true))
     } else {
         crate::bidi::job_based(text, font, color, Some(false))
@@ -857,25 +859,40 @@ fn fetch_px(px: u32) -> u32 {
     STEPS.into_iter().find(|&s| s >= px).unwrap_or(1200)
 }
 
-/// The cover URL to paint at `px`: that size once it has loaded, else the size shown
-/// last for the same cover. A cover that changes size (going full screen, resizing the
-/// window) keeps showing instead of blanking until the new size arrives, or for good
-/// if that download fails.
-fn steady_url(ctx: &egui::Context, base: &str, px: u32) -> String {
-    steady_url_for(ctx, base, px, false)
+/// Lives only for one draw. A ready HTTP texture is keyed by its URL, so the
+/// fallback check and the painter can share the result of the size probe.
+struct CoverImage<'a> {
+    url: Cow<'a, str>,
+    ready: Option<SizedTexture>,
 }
 
-fn steady_url_for(ctx: &egui::Context, base: &str, px: u32, wide: bool) -> String {
-    let want = crate::model::sized_for(base, px, wide);
-    let id = egui::Id::unique(("cover-shown", base, wide));
-    let ready = matches!(egui::Image::new(want.as_str()).load_for_size(ctx, Vec2::splat(px as f32)), Ok(egui::load::TexturePoll::Ready { .. }));
-    if ready {
-        ctx.data_mut(|d| d.insert_temp(id, px));
-        return want;
+impl<'a> CoverImage<'a> {
+    fn new(url: &'a str) -> Self {
+        Self { url: url.into(), ready: None }
     }
-    match ctx.data(|d| d.get_temp::<u32>(id)) {
-        Some(shown) if shown != px => crate::model::sized_for(base, shown, wide),
-        _ => want,
+
+    /// Keep showing the last size while resizing, even if the new download fails.
+    fn steady(ctx: &egui::Context, base: &'a str, px: u32, wide: bool) -> Self {
+        let url = crate::model::sized_for(base, px, wide);
+        let id = egui::Id::unique(("cover-shown", base, wide));
+        if let Ok(TexturePoll::Ready { texture }) = egui::Image::new(url.as_ref()).load_for_size(ctx, Vec2::splat(px as f32)) {
+            ctx.data_mut(|d| *d.get_temp_mut_or(id, px) = px);
+            // File covers and other loaders may depend on the painter's size hint.
+            let ready = crate::images::is_http(&url).then_some(texture);
+            return Self { url, ready };
+        }
+        let url = match ctx.data(|d| d.get_temp::<u32>(id)) {
+            Some(shown) if shown != px => crate::model::sized_for(base, shown, wide),
+            _ => url,
+        };
+        Self { url, ready: None }
+    }
+
+    fn load(&self, ctx: &egui::Context, size: Vec2) -> TextureLoadResult {
+        match self.ready {
+            Some(texture) => Ok(TexturePoll::Ready { texture }),
+            None => egui::Image::new(self.url.as_ref()).load_for_size(ctx, size),
+        }
     }
 }
 
@@ -892,8 +909,8 @@ pub fn paint_preview_cover(ui: &Ui, rect: Rect, thumbs: &[Thumb], side: f32, rad
     let ppp = ui.ctx().pixels_per_point();
     let px = fetch_px((side * ppp) as u32);
     let Some(thumb) = pick_thumb(thumbs, px.min(544)) else { return };
-    let url = steady_url(ui.ctx(), &thumb.url, px);
-    let Ok(egui::load::TexturePoll::Ready { texture }) = egui::Image::new(url.as_str()).load_for_size(ui.ctx(), rect.size()) else {
+    let image = CoverImage::steady(ui.ctx(), &thumb.url, px, false);
+    let Ok(TexturePoll::Ready { texture }) = image.load(ui.ctx(), rect.size()) else {
         paint_cover_px(ui, rect, thumbs, radius, 1.0, px);
         return;
     };
@@ -969,14 +986,14 @@ pub fn paint_preview_cover(ui: &Ui, rect: Rect, thumbs: &[Thumb], side: f32, rad
 /// [`paint_cover`], false when there's none to show: no thumbnail, or it couldn't be had.
 fn cover_shown(ui: &Ui, rect: Rect, thumbs: &[Thumb], radius: f32, zoom: f32) -> bool {
     let px = (rect.width() * ui.ctx().pixels_per_point()) as u32;
-    cover_px_shown(ui, rect, thumbs, radius, zoom, px, false)
+    cover_px_shown(ui, rect, Cover::Square(thumbs), radius, zoom, px)
 }
 
 /// [`paint_cover`] fetching the image at `px` rather than the drawn size. A cover that
 /// animates in size must ask for one fixed size: every new size is a new download,
 /// blank until it arrives.
 pub fn paint_cover_px(ui: &Ui, rect: Rect, thumbs: &[Thumb], radius: f32, zoom: f32, px: u32) {
-    cover_px_shown(ui, rect, thumbs, radius, zoom, px, false);
+    cover_px_shown(ui, rect, Cover::Square(thumbs), radius, zoom, px);
 }
 
 /// [`paint_cover`] for a song: a downloaded one whose cover can't be fetched, as offline,
@@ -993,25 +1010,12 @@ pub fn paint_song_cover_px(ui: &Ui, rect: Rect, t: &Track, radius: f32, px: u32)
 
 /// [`paint_song_cover_px`] showing the middle of the cover, `zoom` times its size.
 fn paint_song_cover_zoomed(ui: &Ui, rect: Rect, t: &Track, radius: f32, zoom: f32, px: u32) {
-    song_cover_shown(ui, rect, t, radius, zoom, px);
+    cover_px_shown(ui, rect, Cover::Song(t), radius, zoom, px);
 }
 
 /// [`paint_song_cover_px`], saying whether the picture itself showed (not yet while it loads).
 pub fn paint_song_cover_shown(ui: &Ui, rect: Rect, t: &Track, radius: f32, px: u32) -> bool {
-    song_cover_shown(ui, rect, t, radius, 1.0, px)
-}
-
-fn song_cover_shown(ui: &Ui, rect: Rect, t: &Track, radius: f32, zoom: f32, px: u32) -> bool {
-    if !ui.is_rect_visible(rect) {
-        return true;
-    }
-    match file_cover(ui, t, px) {
-        Some((texture, uv)) => {
-            paint_texture(ui, texture, rect, radius, Rect::from_center_size(uv.center(), uv.size() / zoom.max(1.0)), Color32::WHITE);
-            true
-        }
-        None => cover_px_shown(ui, rect, &t.thumbs, radius, zoom, px, false),
-    }
+    cover_px_shown(ui, rect, Cover::Song(t), radius, 1.0, px)
 }
 
 /// How a cover's own picture is doing, at the size it's drawn.
@@ -1045,30 +1049,32 @@ fn cover_failed(failed: &mut Vec<egui::Id>, url: egui::Id, load: CoverLoad) -> (
     }
 }
 
-/// The cover in a downloaded song's file and the square of it to show, when the song's
-/// own cover at `px` can't be had (see [`cover_failed`]). `None` for a song that isn't
-/// downloaded, and until the file's cover is read.
-fn file_cover(ui: &Ui, t: &Track, px: u32) -> Option<(egui::load::SizedTexture, Rect)> {
-    let px = fetch_px(px);
-    let url = pick_thumb(&t.thumbs, px.min(544)).map(|thumb| steady_url(ui.ctx(), &thumb.url, px));
-    file_cover_for(ui, t, url.as_deref(), px)
-}
-
 /// [`file_cover`] where the song's own cover is drawn from `url`, `px` across: for the
 /// covers that pick theirs another way. `None` for a song that has none to fetch.
 pub fn file_cover_for(ui: &Ui, t: &Track, url: Option<&str>, px: u32) -> Option<(egui::load::SizedTexture, Rect)> {
+    file_cover(ui, t, url.map(CoverImage::new).as_ref(), px)
+}
+
+/// The cover in a downloaded song's file and the square of it to show, when the song's
+/// own cover at `px` can't be had (see [`cover_failed`]). `None` for a song that isn't
+/// downloaded, and until the file's cover is read.
+fn file_cover(ui: &Ui, t: &Track, image: Option<&CoverImage<'_>>, px: u32) -> Option<(SizedTexture, Rect)> {
     let ctx = ui.ctx();
-    let failed = match url {
-        Some(url) => {
-            let load = match egui::Image::new(url).load_for_size(ctx, Vec2::splat(px as f32)) {
-                Ok(egui::load::TexturePoll::Ready { .. }) => CoverLoad::Ready,
-                Ok(egui::load::TexturePoll::Pending { .. }) => CoverLoad::Pending,
+    let failed = match image {
+        Some(image) => {
+            let load = match image.load(ctx, Vec2::splat(px as f32)) {
+                Ok(TexturePoll::Ready { .. }) => CoverLoad::Ready,
+                Ok(TexturePoll::Pending { .. }) => CoverLoad::Pending,
                 Err(_) => CoverLoad::Failed,
             };
             // By song, not by URL: every size of its cover, however it was picked.
             let id = egui::Id::unique(("cover-failed", &t.id));
-            let mut sizes = ctx.data(|d| d.get_temp::<Vec<egui::Id>>(id)).unwrap_or_default();
-            let (failed, changed) = cover_failed(&mut sizes, egui::Id::unique(url), load);
+            let sizes = ctx.data(|d| d.get_temp::<Vec<egui::Id>>(id));
+            if sizes.is_none() && matches!(load, CoverLoad::Ready) {
+                return None;
+            }
+            let mut sizes = sizes.unwrap_or_default();
+            let (failed, changed) = cover_failed(&mut sizes, egui::Id::unique(image.url.as_ref()), load);
             // Written only when it changes, not every frame the cover is drawn.
             if changed && sizes.is_empty() {
                 ctx.data_mut(|d| d.remove::<Vec<egui::Id>>(id));
@@ -1107,16 +1113,35 @@ fn wants_bigger(px: u32, t: &Thumb, wide: bool) -> bool {
 /// Paint a 16:9 widescreen thumbnail into `rect` (cropping 4:3 letterboxing or square images).
 pub(super) fn paint_cover_wide(ui: &Ui, rect: Rect, thumbs: &[Thumb], radius: f32, zoom: f32) {
     let px = (rect.width().max(rect.height()) * ui.ctx().pixels_per_point()) as u32;
-    cover_px_shown(ui, rect, thumbs, radius, zoom, px, true);
+    cover_px_shown(ui, rect, Cover::Wide(thumbs), radius, zoom, px);
 }
 
-fn cover_px_shown(ui: &Ui, rect: Rect, thumbs: &[Thumb], radius: f32, zoom: f32, px: u32, wide: bool) -> bool {
+enum Cover<'a> {
+    Square(&'a [Thumb]),
+    Wide(&'a [Thumb]),
+    Song(&'a Track),
+}
+
+fn cover_px_shown(ui: &Ui, rect: Rect, cover: Cover<'_>, radius: f32, zoom: f32, px: u32) -> bool {
     if !ui.is_rect_visible(rect) {
         return true;
     }
     let px = fetch_px(px);
+    let wide = matches!(cover, Cover::Wide(_));
+    let thumbs = match cover {
+        Cover::Square(thumbs) | Cover::Wide(thumbs) => thumbs,
+        Cover::Song(song) => &song.thumbs,
+    };
+    let thumb = pick_thumb(thumbs, px.min(544));
+    let image = thumb.map(|t| CoverImage::steady(ui.ctx(), &t.url, px, wide));
+    if let Cover::Song(song) = cover
+        && let Some((texture, uv)) = file_cover(ui, song, image.as_ref(), px)
+    {
+        paint_texture(ui, texture, rect, radius, Rect::from_center_size(uv.center(), uv.size() / zoom.max(1.0)), Color32::WHITE);
+        return true;
+    }
     ui.painter().rect_filled(rect, radius, theme::glass_panel(0.07));
-    let Some(t) = pick_thumb(thumbs, px.min(544)) else {
+    let (Some(t), Some(image)) = (thumb, image) else {
         icon_at(ui, rect.center(), icon::MUSIC, rect.width().min(rect.height()) * 0.3, theme::text_faint());
         return false;
     };
@@ -1127,8 +1152,7 @@ fn cover_px_shown(ui: &Ui, rect: Rect, thumbs: &[Thumb], radius: f32, zoom: f32,
         }
         uv
     };
-    let url = steady_url_for(ui.ctx(), &t.url, px, wide);
-    let shown = remote_shown_with(ui, &url, rect, radius, Color32::WHITE, |size| {
+    let shown = remote_shown_with(ui, &image, rect, radius, Color32::WHITE, |size| {
         // Use the loaded texture's actual dimensions for widescreen so Google hosts never stretch.
         let uv = if wide { Thumb::wide_uv_for(size.x.round() as u32, size.y.round() as u32) } else { t.square_uv() };
         zoom_uv(uv)
@@ -1146,26 +1170,32 @@ fn cover_px_shown(ui: &Ui, rect: Rect, thumbs: &[Thumb], radius: f32, zoom: f32,
 /// `url` over what's painted at `rect`, once it has loaded: nothing meanwhile, nor if it
 /// fails, so what's under it shows.
 pub fn paint_when_ready(ui: &Ui, url: &str, rect: Rect, radius: f32, uv: Rect) {
-    if matches!(egui::Image::new(url).load_for_size(ui.ctx(), rect.size()), Ok(egui::load::TexturePoll::Ready { .. })) {
-        paint_remote(ui, url, rect, radius, uv, Color32::WHITE);
+    if let Ok(TexturePoll::Ready { texture }) = egui::Image::new(url).load_for_size(ui.ctx(), rect.size()) {
+        let image = CoverImage { url: url.into(), ready: Some(texture) };
+        remote_shown_with(ui, &image, rect, radius, Color32::WHITE, |_| uv);
+    }
+}
+
+/// Square crop for custom painters that draw only once a texture is ready.
+fn song_texture(ui: &Ui, song: &Track, px: u32, size: Vec2) -> Option<(SizedTexture, Rect)> {
+    let px = fetch_px(px);
+    let thumb = pick_thumb(&song.thumbs, px.min(544));
+    let image = thumb.map(|t| CoverImage::steady(ui.ctx(), &t.url, px, false));
+    if let Some(file) = file_cover(ui, song, image.as_ref(), px) {
+        return Some(file);
+    }
+    match image?.load(ui.ctx(), size) {
+        Ok(TexturePoll::Ready { texture }) => Some((texture, thumb?.square_uv())),
+        _ => None,
     }
 }
 
 /// [`paint_song_cover_px`] with its own corners, saying whether the picture showed.
 pub fn paint_cover_corners(ui: &Ui, rect: Rect, song: &Track, corners: CornerRadius, px: u32) -> bool {
-    let px = fetch_px(px);
     ui.painter().rect_filled(rect, corners, theme::glass(0.07));
-    if let Some((texture, uv)) = file_cover(ui, song, px) {
-        egui::Image::from_texture(texture).uv(uv).corner_radius(corners).paint_at(ui, rect);
-        return true;
-    }
-    let Some(t) = pick_thumb(&song.thumbs, px.min(544)) else { return false };
-    let url = steady_url(ui.ctx(), &t.url, px);
-    if let Ok(egui::load::TexturePoll::Ready { texture }) = egui::Image::new(url).load_for_size(ui.ctx(), rect.size()) {
-        egui::Image::from_texture(texture).uv(t.square_uv()).corner_radius(corners).paint_at(ui, rect);
-        return true;
-    }
-    false
+    let Some((texture, uv)) = song_texture(ui, song, px, rect.size()) else { return false };
+    egui::Image::from_texture(texture).uv(uv).corner_radius(corners).paint_at(ui, rect);
+    true
 }
 
 /// Paint the cover cropped to fill `rect` (any aspect), tinted, for full-bleed backdrops.
@@ -1183,11 +1213,11 @@ fn cover_fill(ui: &Ui, rect: Rect, thumbs: &[Thumb], song: Option<&Track>, tint:
     let ppp = ui.ctx().pixels_per_point();
     let px = fetch_px((rect.width().max(rect.height()) * ppp) as u32).clamp(200, 1200);
     let thumb = pick_thumb(thumbs, px);
-    let url = thumb.map(|t| steady_url(ui.ctx(), &t.url, px));
-    if let Some((texture, uv)) = song.and_then(|song| file_cover_for(ui, song, url.as_deref(), px)) {
+    let image = thumb.map(|t| CoverImage::steady(ui.ctx(), &t.url, px, false));
+    if let Some((texture, uv)) = song.and_then(|song| file_cover(ui, song, image.as_ref(), px)) {
         egui::Image::from_texture(texture).uv(fill_uv(uv, rect.size())).tint(tint).paint_at(ui, rect);
-    } else if let (Some(t), Some(url)) = (thumb, url) {
-        paint_remote(ui, &url, rect, 0.0, fill_uv(t.square_uv(), rect.size()), tint);
+    } else if let (Some(t), Some(image)) = (thumb, image) {
+        remote_shown_with(ui, &image, rect, 0.0, tint, |_| fill_uv(t.square_uv(), rect.size()));
     }
 }
 
@@ -1212,16 +1242,7 @@ pub fn preload_cover(ctx: &egui::Context, thumbs: &[Thumb], px: u32) {
 /// Says whether the picture showed (not while it loads).
 pub fn paint_disc(ui: &Ui, center: Pos2, r: f32, song: &Track, angle: f32, tint: Color32, px: u32) -> bool {
     ui.painter().circle_filled(center, r, theme::glass_panel(0.07));
-    let px = fetch_px(px);
-    let (texture, uv) = if let Some(file) = file_cover(ui, song, px) {
-        file
-    } else {
-        let Some(t) = pick_thumb(&song.thumbs, px.min(544)) else { return false };
-        let url = steady_url(ui.ctx(), &t.url, px);
-        // While it loads, the loader wakes the UI once it's ready.
-        let Ok(egui::load::TexturePoll::Ready { texture }) = egui::Image::new(url).load_for_size(ui.ctx(), Vec2::splat(r * 2.0)) else { return false };
-        (texture, t.square_uv())
-    };
+    let Some((texture, uv)) = song_texture(ui, song, px, Vec2::splat(r * 2.0)) else { return false };
     let (uc, uh) = (uv.center(), uv.width() / 2.0);
     let mut mesh = egui::Mesh::with_texture(texture.id);
     mesh.vertices.push(egui::epaint::Vertex { pos: center, uv: uc, color: tint });
@@ -2500,7 +2521,8 @@ pub(super) fn track_row_with_look(
     // Picking: the cover (left 54 px) plays, the rest of the row picks.
     let hit_left = if o.pick && o.number.is_none() { rect.left() + 54.0 } else { rect.left() };
     let hit_rect = Rect::from_min_max(pos2(hit_left, rect.top()), pos2(rect.right() - 42.0, rect.bottom()));
-    let resp = named(ui.interact(hit_rect, base.id.with("play"), Sense::click()), &song_name(&t.title, t.explicit)).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let resp = ui.interact(hit_rect, base.id.with("play"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, song_name(&t.title, t.explicit)));
     let h = theme::anim_bool(ui.ctx(), base.id.with("h"), hovered, 0.15);
     // Grows or shrinks on the row's own place, the list around it staying put.
     let press = if resp.is_pointer_button_down_on() { crate::preset::active().app.controls.press_rows } else { 1.0 };
@@ -2609,16 +2631,16 @@ pub(super) fn track_row_with_look(
     } else {
         theme::text()
     };
-    let artists = if o.album_artists || artist_x.is_some() { String::new() } else { t.artist_line() };
+    let artists = if o.album_artists || artist_x.is_some() { Cow::Borrowed("") } else { t.artist_label() };
     let sub = match (&plays, plays_x) {
-        (Some(p), None) if artists.is_empty() => Some(p.clone()),
-        (Some(p), None) => Some(format!("{artists} \u{2022} {p}")),
+        (Some(p), None) if artists.is_empty() => Some(Cow::Borrowed(p.as_str())),
+        (Some(p), None) => Some(Cow::Owned(format!("{artists} \u{2022} {p}"))),
         _ => (!artists.is_empty()).then_some(artists),
     };
     // Who added it first: in a narrow queue the end of the line is cut off.
     let sub = match (sub, &o.added) {
-        (Some(s), Some(by)) if !s.is_empty() => Some(format!("{by} • {s}")),
-        (_, Some(by)) => Some(by.clone()),
+        (Some(s), Some(by)) if !s.is_empty() => Some(Cow::Owned(format!("{by} • {s}"))),
+        (_, Some(by)) => Some(Cow::Borrowed(by.as_str())),
         (sub, _) => sub,
     };
     let title_y = if sub.is_some() { cy - 18.0 } else { cy - 9.0 };
@@ -2638,7 +2660,7 @@ pub(super) fn track_row_with_look(
     if let Some(ax) = artist_x {
         // Its own column: the names still link, and it stops before the next column.
         let room = album_x.or(plays_x).unwrap_or(text_right) - ax - 10.0;
-        artist_text(ui, pos2(ax, cy - 8.0), &t.artist_line(), &t.artists, video_id, theme::regular(13.0), dim, room, acts);
+        artist_text(ui, pos2(ax, cy - 8.0), &t.artist_label(), &t.artists, video_id, theme::regular(13.0), dim, room, acts);
     }
     if let (Some(px), Some(p)) = (plays_x, &plays) {
         let g = plays_galley(ui, p, px, text_right, dim);
@@ -3368,7 +3390,7 @@ pub fn shimmer_band(ui: &Ui, r: Rect, radius: f32, time: f64) {
 /// Paint a remote image into `rect`: the skeleton's shimmer while it downloads (not
 /// egui's spinner), then a quick fade-in. One already loaded just shows.
 pub fn paint_remote(ui: &Ui, url: &str, rect: Rect, radius: f32, uv: Rect, tint: Color32) {
-    remote_shown(ui, url, rect, radius, uv, tint);
+    remote_shown_with(ui, &CoverImage::new(url), rect, radius, tint, |_| uv);
 }
 
 /// Fit the decoded image rather than the sizes advertised in a response. Those
@@ -3377,7 +3399,7 @@ pub(super) fn banner(ui: &Ui, thumbs: &[Thumb], rect: Rect, radius: f32, y_focus
     if ui.is_rect_visible(rect) && rect.is_positive()
         && let Some(t) = thumbs.iter().max_by_key(|t| t.width)
     {
-        remote_shown_with(ui, &t.url, rect, radius, tint, |size| banner_uv(size, rect.size(), y_focus));
+        remote_shown_with(ui, &CoverImage::new(&t.url), rect, radius, tint, |size| banner_uv(size, rect.size(), y_focus));
     }
 }
 
@@ -3404,16 +3426,12 @@ fn banners_crop_without_stretching_or_sampling_outside_the_photo() {
 }
 
 /// [`paint_remote`], false when the image couldn't be had.
-fn remote_shown(ui: &Ui, url: &str, rect: Rect, radius: f32, uv: Rect, tint: Color32) -> bool {
-    remote_shown_with(ui, url, rect, radius, tint, |_| uv)
-}
-
-fn remote_shown_with(ui: &Ui, url: &str, rect: Rect, radius: f32, tint: Color32, uv_for: impl FnOnce(Vec2) -> Rect) -> bool {
+fn remote_shown_with(ui: &Ui, image: &CoverImage<'_>, rect: Rect, radius: f32, tint: Color32, uv_for: impl FnOnce(Vec2) -> Rect) -> bool {
     let fade = 0.22 / f64::from(theme::anim_speed());
     let ctx = ui.ctx();
     let now = ctx.input(|i| i.time);
-    let id = egui::Id::unique(("img-fade", url));
-    match egui::Image::new(url).load_for_size(ctx, rect.size()) {
+    let id = egui::Id::unique(("img-fade", image.url.as_ref()));
+    match image.load(ctx, rect.size()) {
         Ok(egui::load::TexturePoll::Ready { texture }) => {
             // Fade only what was seen loading; Some(None) = waiting, Some(Some(t)) = fading since t.
             let a = match ctx.data(|d| d.get_temp::<Option<f64>>(id)) {
@@ -3553,6 +3571,93 @@ mod wide_cover_tests {
         assert!(!wants_bigger(px, &t, true));
         assert!(wants_bigger(px, &t, false));
         assert!(wants_bigger(fetch_px(640), &t, true));
+    }
+}
+
+#[cfg(test)]
+mod cover_draw_tests {
+    use std::sync::{Arc, Mutex};
+
+    use egui::load::{SizeHint, SizedTexture, TextureLoadResult, TextureLoader, TexturePoll};
+    use egui::{Context, Rect, TextureId, TextureOptions, Vec2};
+
+    use super::{Thumb, Track, paint_song_cover_shown};
+
+    const BASE: &str = "https://lh3.googleusercontent.com/cover=s544";
+
+    #[derive(Default)]
+    struct Probes {
+        calls: Mutex<Vec<(String, SizeHint)>>,
+        pending: Mutex<Option<String>>,
+    }
+
+    impl TextureLoader for Probes {
+        fn id(&self) -> &str { "cover-draw-test" }
+
+        fn load(&self, _: &Context, uri: &str, _: TextureOptions, hint: SizeHint) -> TextureLoadResult {
+            self.calls.lock().unwrap().push((uri.to_owned(), hint));
+            if self.pending.lock().unwrap().as_deref() == Some(uri) {
+                return Ok(TexturePoll::Pending { size: None });
+            }
+            Ok(TexturePoll::Ready { texture: SizedTexture::new(TextureId::User(1), Vec2::splat(544.0)) })
+        }
+
+        fn forget(&self, _: &str) {}
+        fn forget_all(&self) {}
+        fn byte_size(&self) -> usize { 0 }
+    }
+
+    fn draw(ctx: &Context, url: &str, px: u32) {
+        let thumb = Thumb { url: url.into(), width: 544, height: 544 };
+        let song = Track { id: "cover-test".into(), thumbs: vec![thumb], ..Default::default() };
+        ctx.run_ui(Default::default(), |ui| {
+            let rect = Rect::from_min_size(ui.max_rect().min, Vec2::splat(48.0));
+            assert!(paint_song_cover_shown(ui, rect, &song, 4.0, px));
+        }).textures_delta.clear();
+    }
+
+    #[test]
+    fn one_lookup_per_ready_song_cover_and_a_fresh_probe_next_frame() {
+        let ctx = Context::default();
+        let probes = Arc::new(Probes::default());
+        ctx.add_texture_loader(probes.clone());
+        for _ in 0..2 {
+            draw(&ctx, BASE, 60);
+            let mut calls = probes.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0, crate::model::sized(BASE, 60));
+            calls.clear();
+        }
+    }
+
+    #[test]
+    fn resizing_shows_the_previous_size_until_the_larger_cover_is_ready() {
+        let ctx = Context::default();
+        let probes = Arc::new(Probes::default());
+        ctx.add_texture_loader(probes.clone());
+        draw(&ctx, BASE, 60);
+        let big = crate::model::sized(BASE, 360);
+        *probes.pending.lock().unwrap() = Some(big.clone());
+        probes.calls.lock().unwrap().clear();
+        draw(&ctx, BASE, 360);
+        {
+            let calls = probes.calls.lock().unwrap();
+            assert_eq!(calls.first().unwrap().0, big);
+            assert_eq!(calls.last().unwrap().0, crate::model::sized(BASE, 60));
+        }
+        *probes.pending.lock().unwrap() = None;
+        draw(&ctx, BASE, 360);
+        assert_eq!(probes.calls.lock().unwrap().last().unwrap().0, big);
+    }
+
+    #[test]
+    fn size_sensitive_loaders_still_receive_the_actual_draw_size() {
+        let ctx = Context::default();
+        let probes = Arc::new(Probes::default());
+        ctx.add_texture_loader(probes.clone());
+        draw(&ctx, "song-cover://test", 360);
+        let calls = probes.calls.lock().unwrap();
+        assert_ne!(calls.first().unwrap().1, calls.last().unwrap().1);
     }
 }
 

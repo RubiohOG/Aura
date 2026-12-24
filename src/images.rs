@@ -33,7 +33,7 @@ enum Entry {
     Failed(String, Instant),
 }
 
-fn is_http(uri: &str) -> bool {
+pub(crate) fn is_http(uri: &str) -> bool {
     uri.starts_with("https://") || uri.starts_with("http://")
 }
 
