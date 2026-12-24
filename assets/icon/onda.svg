@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1024" height="1024" viewBox="0 0 200 200">
+  <defs>
+        <path id="tile" d="M68 2H132C154 2 165 3 176 10C182 14 186 18 190 24C197 35 198 46 198 68V132C198 154 197 165 190 176C186 182 182 186 176 190C165 197 154 198 132 198H68C46 198 35 197 24 190C18 186 14 182 10 176C3 165 2 154 2 132V68C2 46 3 35 10 24C14 18 18 14 24 10C35 3 46 2 68 2Z"/>
+        <clipPath id="crop"><use xlink:href="#tile"/></clipPath>
+        <linearGradient id="glass" x1=".2" y1="0" x2=".85" y2="1">
+          <stop stop-color="#5a3ea6"/><stop offset=".36" stop-color="#281957"/><stop offset=".74" stop-color="#130c30"/><stop offset="1" stop-color="#7047db"/>
+        </linearGradient>
+        <linearGradient id="rim" x2=".39" y2="1">
+          <stop stop-color="#fff" stop-opacity=".85"/><stop offset=".22" stop-color="#ecdcff" stop-opacity=".44"/><stop offset=".56" stop-color="#0e1020" stop-opacity=".6"/><stop offset=".84" stop-color="#ecdcff" stop-opacity=".53"/><stop offset="1" stop-color="#fff" stop-opacity=".32"/>
+        </linearGradient>
+        <linearGradient id="sheen" x2="0.8" y2=".75">
+          <stop stop-color="#fff" stop-opacity=".28"/><stop offset=".55" stop-color="#fff" stop-opacity=".02"/><stop offset="1" stop-color="#fff" stop-opacity=".08"/>
+        </linearGradient>
+        <radialGradient id="bloom">
+          <stop stop-color="#bb89ff"/><stop offset=".45" stop-color="#7047db" stop-opacity=".75"/><stop offset="1" stop-color="#130c30" stop-opacity="0"/>
+        </radialGradient>
+        <linearGradient id="frost" x1=".25" y1="0" x2=".82" y2="1">
+          <stop stop-color="#fff"/><stop offset=".24" stop-color="#f8ffff"/><stop offset=".51" stop-color="#ecdcff"/><stop offset=".82" stop-color="#bb89ff"/><stop offset="1" stop-color="#79e7ff"/>
+        </linearGradient>
+        <linearGradient id="fold" x1="0" y1="0" x2=".44" y2="1">
+          <stop stop-color="#281957"/><stop offset=".28" stop-color="#7047db"/><stop offset=".82" stop-color="#bb89ff"/><stop offset="1" stop-color="#ecdcff"/>
+        </linearGradient>
+        <linearGradient id="stem" x1=".1" y1="0" x2=".85" y2="1">
+          <stop stop-color="#ecdcff"/><stop offset=".5" stop-color="#fff"/><stop offset="1" stop-color="#79e7ff"/>
+        </linearGradient>
+    </defs>
+      <use xlink:href="#tile" fill="url(#glass)"/>
+      <g clip-path="url(#crop)">
+        <ellipse cx="22" cy="189" rx="150" ry="78" fill="url(#bloom)" opacity=".72"/>
+        <ellipse cx="187" cy="38" rx="104" ry="111" fill="url(#bloom)" opacity=".72"/>
+        <path d="M0 0H212V24Q158 78 90 84Q20 90 -18 138Z" fill="url(#sheen)"/>
+        <path d="M-5 129Q23 88 93 84T209 21" fill="none" stroke="#fff" opacity=".12" stroke-width=".8"/>
+        <path d="M-10 190Q48 180 106 150T212 82V213H-10Z" fill="url(#sheen)" opacity=".68"/>
+        <g stroke="url(#rim)" stroke-width="1.4">
+          <rect x="29" y="82" width="21" height="43" rx="10.5" fill="url(#fold)"/>
+          <rect x="59" y="54" width="22" height="88" rx="11" fill="url(#frost)"/>
+          <rect x="89" y="33" width="22" height="134" rx="11" fill="url(#stem)"/>
+          <rect x="119" y="64" width="22" height="85" rx="11" fill="url(#frost)"/>
+          <rect x="150" y="79" width="21" height="40" rx="10.5" fill="url(#fold)"/>
+          <path d="M29 104Q41 104 50 98V93Q50 82 40 82Q29 82 29 93ZM59 94Q69 90 81 83V65A11 11 0 0 0 59 65ZM89 79Q98 74 111 71V44A11 11 0 0 0 89 44Z" fill="#fff" opacity=".33" stroke="none"/>
+        </g>
+      </g>
+      <use xlink:href="#tile" fill="none" stroke="url(#rim)" stroke-width="2.5"/>
+      <path d="M10 60Q8 10 56 9L111 8" stroke="#fff" stroke-width="2" opacity=".17" fill="none"/>
+      <path d="M187 156Q184 181 156 187" stroke="#fff" stroke-width="2" opacity=".23" fill="none"/>
+</svg>

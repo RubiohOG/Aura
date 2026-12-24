@@ -186,6 +186,23 @@ impl ListFind {
         if total < MIN_SONGS && self.query.is_empty() {
             return false;
         }
+        let count = self.searching(page).then(|| self.rows(page, tracks)).flatten();
+        self.field(ui, count.map(|s| (s.len(), total)), crate::tr!("ui-find-list"))
+    }
+
+    pub fn filter_cards(&mut self, ui: &mut Ui, page: &Page) {
+        if self.page.as_ref() != Some(page) {
+            self.page = Some(page.clone());
+            self.query.clear();
+        }
+        self.field(ui, None, crate::tr!("nav-card-filter"));
+    }
+
+    pub fn card_matches(&self, card: &Card) -> bool {
+        self.query.trim().is_empty() || has_words(&format!("{} {}", card.title, card.subtitle), &self.query)
+    }
+
+    fn field(&mut self, ui: &mut Ui, count: Option<(usize, usize)>, hint: &str) -> bool {
         let w = ui.available_width().min(BOX_W);
         let (rect, field) = ui.allocate_exact_size(vec2(w, BOX_H), Sense::click());
         let field = field.on_hover_cursor(egui::CursorIcon::Text);
@@ -193,7 +210,7 @@ impl ListFind {
         icon_at(ui, pos2(rect.left() + 18.0, rect.center().y), icon::SEARCH, 15.0, theme::text_dim());
         let clearable = !self.query.is_empty();
         let end = rect.right() - if clearable { 36.0 } else { 12.0 };
-        let count = self.searching(page).then(|| self.rows(page, tracks)).flatten().map(|s| ui.painter().layout_no_wrap(crate::tr!("ui-find-count", found = s.len(), total = total), theme::regular(12.5), theme::text_faint()));
+        let count = count.map(|(found, total)| ui.painter().layout_no_wrap(crate::tr!("ui-find-count", found = found, total = total), theme::regular(12.5), theme::text_faint()));
         let count_w = count.as_ref().map_or(0.0, |g| g.size().x + 8.0);
         let inner = Rect::from_min_max(pos2(rect.left() + 34.0, rect.top() + 3.0), pos2((end - count_w).max(rect.left() + 60.0), rect.bottom() - 3.0));
         if let Some(g) = count {
@@ -203,7 +220,7 @@ impl ListFind {
         // In a child, so what comes after the box (the Sort button) isn't drawn over it.
         let edit = ui.new_child(egui::UiBuilder::new().id_salt("find-field").max_rect(inner).layout(egui::Layout::left_to_right(egui::Align::Center))).add(
             egui::TextEdit::singleline(&mut self.query)
-                .hint_text(egui::RichText::new(crate::tr!("ui-find-list")).color(theme::text_faint()))
+                .hint_text(egui::RichText::new(hint).color(theme::text_faint()))
                 .font(theme::regular(14.0))
                 .frame(egui::Frame::NONE)
                 .align(egui::Align2::LEFT_CENTER)
@@ -479,6 +496,18 @@ mod tests {
 
     fn card(title: &str) -> Card {
         Card { title: title.into(), subtitle: String::new(), thumbs: vec![], target: Target::Playlist(title.into()), round: false, links: vec![], album: None }
+    }
+
+    #[test]
+    fn cards_match_across_titles_and_credits_without_accents() {
+        let mut album = card("The Night");
+        album.subtitle = "Solène".into();
+        let mut find = ListFind { query: "solene NIGHT".into(), ..Default::default() };
+        assert!(find.card_matches(&album));
+        find.query.push_str(" river");
+        assert!(!find.card_matches(&album));
+        find.query.clear();
+        assert!(find.card_matches(&album));
     }
 
     #[test]

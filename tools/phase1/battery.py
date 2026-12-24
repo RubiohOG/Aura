@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import time
 
-BUNDLE = "YT Music by Rubioh.app/Contents/MacOS/ytm-rs"
+BUNDLES = ("/Aura.app/Contents/MacOS/ytm-rs", "/YT Music by Rubioh.app/Contents/MacOS/ytm-rs")
 
 
 def on_battery():
@@ -23,9 +23,9 @@ def on_battery():
 
 def player():
     listing = subprocess.check_output(["ps", "-ax", "-o", "pid=,comm="], text=True)
-    matches = [int(s.split(maxsplit=1)[0]) for s in listing.splitlines() if s.endswith(BUNDLE)]
+    matches = [int(s.split(maxsplit=1)[0]) for s in listing.splitlines() if s.endswith(BUNDLES)]
     if len(matches) != 1:
-        raise SystemExit("Open exactly one copy of YT Music by Rubioh.app.")
+        raise SystemExit("Open exactly one copy of Aura.app.")
     return matches[0]
 
 

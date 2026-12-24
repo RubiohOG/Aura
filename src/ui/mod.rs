@@ -282,6 +282,7 @@ pub enum Action {
     Description(String, String),
     PreviewAlbumCover(Vec<crate::model::Thumb>),
     Go(Page),
+    AccountSettings,
     QueueJump(usize),
     QueueRemove(usize),
     /// The songs the picking in the queue picked out, the one playing staying.
@@ -510,6 +511,8 @@ pub struct HomeState {
     pub chips: Vec<Chip>,
     pub shelves: Vec<Shelf>,
     pub continuation: Option<String>,
+    /// Explore only looks a short way into a fresh Home feed for personal mixes.
+    pub explore_pages: u8,
     /// When the next shelves were requested (app time, s), while they load.
     pub loading_more: Option<f64>,
     pub picks_loading: bool,
@@ -698,6 +701,7 @@ pub struct App {
     uploads: Option<Vec<Track>>,
     /// Library › Downloads, read from the download index when the tab opens.
     downloads: Option<Vec<Track>>,
+    download_bytes: Option<u64>,
     /// How many of this session's saves `downloads` has (`downloads::saved_since`).
     downloads_seen: usize,
     offline_playlists: offline_playlists::Snapshots,
@@ -922,6 +926,7 @@ pub struct App {
     theme_id: String,
     /// Preset whose chrome (glass, corner radius) is installed in the egui style.
     chrome_applied: Option<String>,
+    thumbnails: Arc<crate::images::Textures>,
     /// Light or dark pages (the app's own theme's; see `light_pages`).
     appearance: theme::Appearance,
     /// The theme's accent colour, the system's or the listener's own.
@@ -1101,6 +1106,9 @@ pub struct App {
 
     // account / misc
     logged_in: bool,
+    // Preserve the saved account queue while Downloads is used with a locked Keychain.
+    protected_queue: Option<String>,
+    limited_start: bool,
     /// The Spotify transfer, running on the network runtime.
     transfer: Arc<crate::transfer::Transfer>,
     xfer: transfer::Setup,
@@ -1368,6 +1376,7 @@ impl App {
         crate::sources::set_downloads(get("sources_downloads").is_some_and(|v| v == "1"));
         crate::lastfm::init(backend.data_dir());
         let logged_in = backend.is_logged_in();
+        let limited_start = backend.account_unavailable();
         saved::reset(logged_in);
         // Before any request: a song started at launch (dev hooks) must see this setting.
         backend.set_high_quality(get("high_quality").is_none_or(|v| v == "1"));
@@ -1496,6 +1505,7 @@ impl App {
             history: None,
             uploads: None,
             downloads: None,
+            download_bytes: None,
             downloads_seen: 0,
             offline_playlists,
             offline_playlist_scope,
@@ -1685,6 +1695,7 @@ impl App {
             // Dev hook: YTM_THEME=<preset id> tries a theme without saving it.
             theme_id: saved_theme(std::env::var("YTM_THEME").ok(), &get),
             chrome_applied: None,
+            thumbnails: Arc::default(),
             // Dev hook: YTM_APPEARANCE=light|dark|system tries a mode without saving it.
             appearance: theme::Appearance::from_key(&dev_var("YTM_APPEARANCE").map(str::to_owned).or_else(|| get("appearance")).unwrap_or_else(|| if crate::preset::rubioh::enabled() { "dark".into() } else {String::new()} )),
             accent_source: AccentSource::from_key(&get("custom_accent").unwrap_or_default()),
@@ -1797,6 +1808,8 @@ impl App {
             lyric_clock: Default::default(),
             record_angle: 0.0,
             logged_in,
+            protected_queue: None,
+            limited_start,
             signing_in: Default::default(),
             cookie_import_open: false,
             cookie_input: String::new(),
@@ -1841,10 +1854,13 @@ impl App {
         // only searches; YTM_PAGE opens a page; YTM_NOWPLAYING opens the overlay.
         if let Some(s) = get(SESSION_KEY).filter(|_| std::env::var_os("YTM_SMOKE").is_none()) {
             app.restore_session(&s);
-            app.resume_on_open_pending = app.resume_on_open && app.resume_at.is_some();
-            // Playing on by itself, it opens the stream anyway.
-            if !app.resume_on_open_pending {
-                app.prefetch_restored();
+            if app.limited_start {
+                app.protected_queue = Some(s);
+            } else {
+                app.resume_on_open_pending = app.resume_on_open && app.resume_at.is_some();
+                if !app.resume_on_open_pending {
+                    app.prefetch_restored();
+                }
             }
         }
         let smoke = std::env::var("YTM_SMOKE").ok().filter(|q| !q.is_empty());
@@ -1929,7 +1945,7 @@ impl App {
             .and_then(|b| serde_json::from_slice::<HomeCache>(&b).ok())
             .filter(|c| c.logged_in == app.logged_in && (!c.logged_in || (c.account.is_some() && c.account == app.backend.history_account())) && c.hl == app.locale.hl && c.gl == app.locale.gl && c.videos == app.home_videos && !c.shelves.is_empty())
         {
-            app.home = Some(HomeState { chips: c.chips, shelves: c.shelves, continuation: None, loading_more: None, picks_loading: false, picks_expanded: false });
+            app.home = Some(HomeState { chips: c.chips, shelves: c.shelves, continuation: None, explore_pages: 0, loading_more: None, picks_loading: false, picks_expanded: false });
         }
         // Dev hook: YTM_QUEUE opens the queue drawer.
         if std::env::var_os("YTM_QUEUE").is_some() {
@@ -2558,6 +2574,10 @@ impl eframe::App for App {
         let pointer_over = ctx.input(|i| i.pointer.hover_pos()).is_some();
         let lost_focus = self.was_focused && !focused;
         let refocused = window_refocused(&mut self.was_focused, focused);
+        #[cfg(target_os = "macos")]
+        if refocused {
+            self.backend.retry_keychain(false);
+        }
         let hidden = self.in_tray || ctx.input(|i| i.viewport().minimized == Some(true));
         let tray_interacting = crate::tray::interacting()
             || (self.tray.is_some() && ctx.input(|i| i.viewport().close_requested()));
@@ -2719,10 +2739,10 @@ impl eframe::App for App {
         self.mac_window(ctx);
         self.sync_title(ctx);
         let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
-        // Only the full window: the mini player is small and kept in sight, and switching
-        // to or from it changes the window under the check. One about to turn into it (focus
-        // went to a window that may cover it) waits for that.
-        let shown = !self.in_tray && !minimized && !self.mini.busy() && self.focus_mini_switch_at.is_none();
+        // AppKit reports coverage for floating windows too. Wait for the resize to
+        // settle and leave picture in picture running through changes of visibility.
+        let watch_mini = cfg!(target_os = "macos") && self.mini.showing() && !mini::video_active();
+        let shown = !self.in_tray && !minimized && (!self.mini.busy() || watch_mini) && self.focus_mini_switch_at.is_none();
         if refocused {
             self.occlusion.recheck();
         }
@@ -2811,7 +2831,12 @@ impl eframe::App for App {
             }
         } else if np_transition {
             pace::repaint_after(ctx, Duration::from_millis(33));
-        } else if playing && (self.calm_browse(ctx) || self.calm_strip(ctx) || (!self.np_open && !self.mini.busy() && !widgets::equalizer_shown(ctx) && !shell::browse_moves(self))) {
+        } else if playing && let Some(gap) = nowplaying::idle_gap(self, ctx) {
+            // Hidden transport. Lyrics and other animations can wake us sooner.
+            pace::repaint_after(ctx, gap);
+        } else if playing && self.calm_mini(ctx) {
+            pace::repaint_after(ctx, mini::progress_gap(self, ctx));
+        } else if playing && (self.calm_browse(ctx) || (!self.np_open && !self.mini.busy() && !widgets::equalizer_shown(ctx) && !shell::browse_moves(self))) {
             // Browsing with nothing moving but the progress line and the time: the line
             // moves a few pixels a second, about one a frame at 10 fps.
             pace::repaint_after(ctx, Duration::from_millis(100));
@@ -2895,7 +2920,7 @@ impl eframe::App for App {
         let chrome = format!("{:p}|{:p}", look, self.lyric_prefs.style(look));
         if self.chrome_applied.as_deref() != Some(chrome.as_str()) {
             if self.chrome_applied.is_none() {
-                ctx.add_texture_loader(Arc::new(crate::images::Textures::default()));
+                ctx.add_texture_loader(self.thumbnails.clone());
             }
             theme::apply_chrome(&ctx, look, self.lyric_prefs.style(look));
             self.chrome_applied = Some(chrome);
@@ -2914,9 +2939,15 @@ impl eframe::App for App {
         let covered = !self.fullscreen && np >= 1.0;
         titlebar::set_fullscreen(&ctx, self.fullscreen);
         titlebar::set_classic(&ctx, self.classic_titlebar);
-        titlebar::sync(&ctx, layout == mini::Layout::Full);
+        titlebar::sync(&ctx, layout == mini::Layout::Full, self.panels.enabled && !covered && !self.fullscreen);
         dev::dev_memory(&ctx, now);
         dev::dev_probe(&ctx);
+        if self.mini.take_trim(&ctx, now) {
+            self.thumbnails.trim_for_mini();
+            if let Some(gl) = frame.gl() {
+                crate::shader::shrink_glass(gl);
+            }
+        }
         if layout == mini::Layout::Mini && mini::video_active() {
             mini::video_pip(self, ui, now);
             // Any shape: by every edge and corner, unlike the strip.
@@ -2934,7 +2965,12 @@ impl eframe::App for App {
             return;
         }
         if layout != mini::Layout::Full {
-            shell::background(self, ui, screen, now);
+            if layout == mini::Layout::Mini && self.immersive() && !theme::light() {
+                // The glass strip paints its own opaque base, including under Up next.
+                shell::background_clock(self, now);
+            } else {
+                shell::background(self, ui, screen, now);
+            }
             if layout == mini::Layout::Mini {
                 mini::strip(self, ui, now);
                 titlebar::resize_sides(&ctx);
@@ -3060,7 +3096,12 @@ impl eframe::App for App {
             let below = if cfg!(target_os = "macos") { titlebar::HEIGHT as i8 } else { 0 };
             let side_margin = egui::Margin { left: 14, right: 14, top: titlebar::top_margin(16, 32.0) + below, bottom: 16 };
             let border = egui::Stroke::new(if app_style.sidebar_border > 0.0 { 1.0 } else { 0.0 }, theme::glass(app_style.sidebar_border));
+            let inset = if self.panels.enabled { crate::preset::rubioh::INSET } else { 0 };
+            let gap = f32::from(inset);
             let side_frame = match app_style.sidebar {
+                _ if self.panels.enabled => egui::Frame::new()
+                    .outer_margin(egui::Margin { left: inset, top: inset, right: 0, bottom: inset })
+                    .inner_margin(egui::Margin { top: below + 4, ..side_margin }),
                 SidebarStyle::Glass => egui::Frame::new().fill(theme::panel(side_alpha)).inner_margin(side_margin),
                 SidebarStyle::Transparent => egui::Frame::new().inner_margin(side_margin),
                 SidebarStyle::Solid => egui::Frame::new().fill(look.solid()).stroke(border).inner_margin(side_margin),
@@ -3072,17 +3113,18 @@ impl eframe::App for App {
                     .inner_margin(egui::Margin::symmetric(12, 14)),
             };
             // As wide as it's drawn: the rail's width once collapsed.
-            let full_side = shell::sidebar_w(self, &ctx);
+            let full_side = shell::sidebar_w(self, &ctx) + gap;
             let collapse = shell::sidebar_collapse(self, &ctx);
-            let side_w = full_side - (full_side - shell::rail_w(self)) * collapse;
+            let side_w = egui::lerp(full_side..=shell::rail_w(self) + gap, collapse);
             let side = egui::Panel::left("nav").resizable(false)
                 .exact_size(side_w)
                 .frame(side_frame)
                 .show_separator_line(false)
                 .show(ui, |ui| {
                     if self.panels.enabled {
-                        let r = ui.max_rect().expand2(egui::vec2(12.0, 0.0)).with_min_y(screen.top()+3.0).with_max_y(ui.max_rect().bottom()+6.0);
-                        rubioh::surface(self,ui,r,false);
+                        let r = ui.max_rect() + side_frame.inner_margin;
+                        rubioh::surface(self, ui, r, false);
+                        ui.set_clip_rect(ui.clip_rect().intersect(r));
                     } else if let (Some([a, px]), Some(bg)) = (app_style.nav_item.cover_tint.filter(|_| !light && !self.flat_bg), self.bg.as_ref()) {
                         // The cover's blur showing through the top of the sidebar, fading out.
                         let r = ui.max_rect().expand2(egui::vec2(14.0, 0.0));
@@ -3118,12 +3160,12 @@ impl eframe::App for App {
                 // No room to give it without crushing the page: it floats over that instead,
                 // no wider than its default, since it has no edge to drag narrower here.
                 let w = shell::queue_w(self, (screen.width() - 40.0).min(shell::QUEUE_W.1));
-                let r = egui::Rect::from_min_size(egui::pos2(screen.right() - w * q, screen.top()), egui::vec2(w, screen.height() - self.bar_height()));
+                let r = egui::Rect::from_min_size(egui::pos2(screen.right() - (w + gap) * q, screen.top() + gap), egui::vec2(w, screen.height() - self.bar_height() - 2.0 * gap));
                 self.queue_float = Some(r);
                 egui::Area::new(queue_float_layer().id).order(egui::Order::Middle).fixed_pos(r.min).show(&ctx, |ui| {
                     ui.allocate_rect(r, egui::Sense::click_and_drag());
                     if self.panels.enabled {
-                        rubioh::surface(self, ui, r.shrink(5.0), true);
+                        rubioh::surface(self, ui, r, true);
                     } else {
                         ui.painter().rect_filled(r, 0.0, theme::panel(0.94));
                     }
@@ -3137,13 +3179,20 @@ impl eframe::App for App {
                 // As wide as it was dragged, leaving the page room beside it.
                 let room = screen.width() - side_w - if self.panels.enabled && screen.width() >= 900.0 { 500.0 } else { shell::QUEUE_PAGE_MIN };
                 let w = shell::queue_w(self, room);
+                let drawer = if self.panels.enabled {
+                    egui::Frame::new()
+                        .outer_margin(egui::Margin { left: 0, top: inset, right: inset, bottom: inset })
+                        .inner_margin(14)
+                } else {
+                    egui::Frame::new().fill(theme::panel(0.42)).inner_margin(egui::Margin::symmetric(14, 16))
+                };
                 let panel = egui::Panel::right("queue").resizable(false)
                     .exact_size(w * q)
-                    .frame(egui::Frame::new().fill(if self.panels.enabled {Color32::TRANSPARENT} else {theme::panel(0.42)}).inner_margin(if self.panels.enabled {egui::Margin::symmetric(24, 24)} else {egui::Margin::symmetric(14,16)}))
+                    .frame(drawer)
                     .show_separator_line(false)
                     .show(ui, |ui| {
                         if self.panels.enabled {
-                            let r = ui.max_rect().expand(14.0);
+                            let r = ui.max_rect() + drawer.inner_margin;
                             rubioh::surface(self, ui, r, true);
                             ui.set_clip_rect(ui.clip_rect().intersect(r));
                         }
@@ -3151,12 +3200,17 @@ impl eframe::App for App {
                     });
                 // Once it's all the way out: the left edge drags.
                 if q >= 1.0 {
-                    shell::queue_resize_handle(self, &ctx, panel.response.rect, room);
+                    shell::queue_resize_handle(self, &ctx, panel.response.rect - drawer.outer_margin, room);
                 }
             }
             let sheet = app_style.sheet.map_or((Color32::TRANSPARENT, 0), |[a, r]| (theme::glass(a), r as u8));
             let _content = egui::CentralPanel::default()
-                .frame(egui::Frame::new().fill(sheet.0).corner_radius(egui::CornerRadius { nw: sheet.1, ne: 0, sw: 0, se: 0 }).inner_margin(egui::Margin { left: if self.panels.enabled {20} else {28}, right: 0, top: titlebar::top_margin(14, 42.0), bottom: 0 }))
+                .frame(egui::Frame::new().fill(sheet.0).corner_radius(egui::CornerRadius { nw: sheet.1, ne: 0, sw: 0, se: 0 }).inner_margin(egui::Margin {
+                    left: if self.panels.enabled { inset } else { 28 },
+                    right: 0,
+                    top: if self.panels.enabled { inset } else { titlebar::top_margin(14, 42.0) },
+                    bottom: 0,
+                 }))
                 .show(ui, |ui| {
                     let glass = crate::shader::glass_ready() && !light;
                     let under_top = glass && app_style.glass.top_bar.is_some();
@@ -3175,9 +3229,10 @@ impl eframe::App for App {
                     let panel = ui.max_rect();
                     let row_h = app_style.search_look.height.max(42.0) + 6.0;
                     let top = if under_top { screen.top() } else { panel.top() + row_h };
-                    let bottom = if under_bar { screen.bottom() } else { panel.bottom() };
+                    // Keep the cover colors beneath the glass, but leave the bottom gutter clear.
+                    let bottom = if under_bar { screen.bottom() - gap } else { panel.bottom() };
                     let page_rect = egui::Rect::from_min_max(egui::pos2(panel.left(), top), egui::pos2(panel.right(), bottom));
-                    self.page_insets = [if under_top { panel.top() + row_h - screen.top() } else { 0.0 }, if under_bar { self.bar_height() } else { 0.0 }];
+                    self.page_insets = [if under_top { panel.top() + row_h - screen.top() } else { 0.0 }, if under_bar { self.bar_height() - gap } else { 0.0 }];
                     let mut page_ui = ui.new_child(egui::UiBuilder::new().scope_id(page_id).max_rect(page_rect));
                     // Clipped at the panel's own left edge, not the page's: a cover's shadow
                     // spreads into the margin there, as it does without the glass.
@@ -3194,7 +3249,7 @@ impl eframe::App for App {
             #[cfg(target_os = "macos")]
             {
                 let open_right = side.response.rect.left() + full_side - f32::from(side_frame.outer_margin.right);
-                let r = titlebar::sidebar_button_rect(&ctx, open_right, _content.inner, collapse);
+                let r = titlebar::sidebar_button_rect(&ctx, open_right, _content.inner, collapse, self.panels.enabled);
                 shell::macos_sidebar_button(self, ui, r);
             }
         }
@@ -3406,7 +3461,9 @@ impl App {
             avatar: self.account_avatar.clone(),
             playlists: self.library.as_ref().map(|l| l.playlists.clone()).or_else(|| self.sidebar_cache.clone()).unwrap_or_default(),
         });
-        storage.set_string("account_cache", cache.and_then(|c| serde_json::to_string(&c).ok()).unwrap_or_default());
+        if !self.backend.account_unavailable() {
+            storage.set_string("account_cache", cache.and_then(|c| serde_json::to_string(&c).ok()).unwrap_or_default());
+        }
         storage.set_string("normalize", self.normalize.key().to_owned());
         storage.set_string("log_volume", b(self.log_volume));
         storage.set_string("volume_step", self.volume_step.to_string());
@@ -3577,7 +3634,8 @@ impl App {
         storage.set_string("np_art", b(self.np_tab == NpTab::Art));
         // Background test runs leave the user's real "last song" alone unless asked, and
         // where long tracks were left.
-        let test_run = std::env::var_os("YTM_BACKGROUND").is_some() && std::env::var_os("YTM_SAVE_SESSION").is_none();
+        let test_run = self.backend.account_unavailable() || self.protected_queue.is_some()
+            || (std::env::var_os("YTM_BACKGROUND").is_some() && std::env::var_os("YTM_SAVE_SESSION").is_none());
         if let Some(s) = self.session_json().filter(|_| !test_run) {
             storage.set_string(SESSION_KEY, s);
         }

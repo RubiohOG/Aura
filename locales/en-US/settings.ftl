@@ -38,6 +38,15 @@ settings-restart-to-apply = Restart to apply
 
 settings-signed-in-desc = Signed in with Google. Your home feed, library and likes come from this account. Saved encrypted in Windows Credential Manager.
 settings-signed-in-desc-system = Signed in with Google. Your home feed, library and likes come from this account. Saved in the system's keyring, or, if it can't be used, in a file only you can read.
+settings-signed-in-desc-mac = Signed in with Google. Aura encrypts your session on this Mac and keeps the key in Keychain.
+settings-keychain = Keychain access
+settings-keychain-retry = Retry Keychain access
+settings-keychain-incomplete = Aura couldn’t record your sign-out. Try again before quitting or the previous session may return.
+settings-keychain-attention = Check Keychain access in Account settings
+settings-keychain-limited = Aura can’t access your saved session yet. You can still play your downloads.
+settings-keychain-temporary = Your session is in memory. You may need to sign in again if you quit before Aura can save it.
+settings-keychain-removing = You’re signed out. Aura will finish removing the saved session when Keychain access is available.
+settings-keychain-local = Sign out on this Mac
 settings-sign-out = Sign out
 settings-channel = Channel
 settings-channel-desc = Your Google account and each YouTube channel it manages have their own library, likes, history and recommendations.
@@ -404,10 +413,12 @@ settings-keep-on-top-wayland-restart-desc = The window changes from the next sta
 ## App icon
 
 settings-app-icon-note-linux = Changes the icon in the app menu, on the window and in the tray
+settings-app-icon-note-macos = Changes the app icon in the Dock and Finder
 settings-app-icon-note = Changes the icon on the window, taskbar, tray and Start menu
 settings-app-icon-note-desktop = The desktop shortcut was installed for all users, so it keeps the icon it was installed with
 settings-app-icon = App icon
 settings-preview = Preview
+settings-preview-macos = How the icon looks at different sizes.
 settings-preview-desc = How it looks on the taskbar and in the tray.
 settings-app-icon-named = App icon: { $name }
 # The app icons' names. "YT Music" and "Fluent" stay as they are.
@@ -673,6 +684,9 @@ settings-esc = Esc
 ## Updates
 
 settings-updates = Updates
+settings-rubioh-manual = Manual updates
+settings-rubioh-manual-desc = Quit the app before replacing it with a new copy. Your library and settings are stored separately. macOS may ask for Keychain access again.
+settings-rubioh-credit = Based on Aeri
 settings-updates-dev-build = Updates only work in the installed or portable app (this is a development build).
 settings-checking-for-updates = Checking for updates…
 settings-up-to-date = You're on the latest version ({ $version }).

@@ -260,17 +260,18 @@ impl App {
             // Parsed before Show music videos on Home changed: it would bring back what the
             // switch took away (or the other way round), and be cached under the new setting.
             Resp::Home(page) if home_is_stale(&page, self.home_videos) => {}
-            Resp::HomeMore(page) if home_is_stale(&page, self.home_videos) => {
-                if let Some(h) = &mut self.home {
-                    h.loading_more = None;
-                }
-            }
             Resp::Home(page) => self.on_home(page),
-            Resp::HomeMore(page) => {
-                if let Some(h) = &mut self.home {
-                    h.shelves.extend(page.shelves);
-                    h.continuation = page.continuation;
+            Resp::HomeMore(token, page) => {
+                if let Some(h) = &mut self.home
+                    && h.continuation.as_deref() == Some(token.as_str())
+                {
                     h.loading_more = None;
+                    if home_is_stale(&page, self.home_videos) || self.home_loading {
+                        return;
+                    }
+                    h.shelves.extend(page.shelves);
+                    h.continuation = page.continuation.filter(|next| next != &token);
+                    self.discover.invalidate();
                 }
             }
             Resp::Explore(e) => {
@@ -1006,7 +1007,11 @@ impl App {
                     }
                 }
             }
-            Resp::LoggedIn(v) => self.on_logged_in(v, now),
+            Resp::LoggedIn(v) => {
+                if self.backend.is_logged_in() == v {
+                    self.on_logged_in(v, now);
+                }
+            }
             Resp::Error(e) => self.on_error(e, None, false),
             Resp::LoadFailed { load, failed } => match *failed {
                 Resp::Offline => self.on_offline(Some(load)),
@@ -1081,6 +1086,7 @@ impl App {
             chips,
             shelves: page.shelves,
             continuation: page.continuation,
+            explore_pages: 0,
             loading_more: None,
             picks_loading: false,
             picks_expanded: false,
@@ -1101,7 +1107,9 @@ impl App {
                 chips: h.chips.clone(),
                 shelves: h.shelves.clone(),
             };
-            super::HomeCache::store(self.backend.data_dir(), Some(cache));
+            if !self.backend.account_unavailable() {
+                super::HomeCache::store(self.backend.data_dir(), Some(cache));
+            }
         }
     }
 
@@ -1140,7 +1148,9 @@ impl App {
     pub(super) fn read_downloads(&mut self) {
         // Counted first: a song saved meanwhile is taken on again next time, not missed.
         self.downloads_seen = crate::downloads::saves();
-        self.downloads = Some(crate::downloads::all());
+        let (songs, bytes) = crate::downloads::all();
+        self.downloads = Some(songs);
+        self.download_bytes = Some(bytes);
     }
 
     /// Library › Downloads takes on the songs saved since it was read, at the top, from
@@ -1163,6 +1173,7 @@ impl App {
             self.selection.rows = new.iter().enumerate().filter(|(_, t)| picked.contains(t.id.as_str())).map(|(i, _)| i).collect();
             self.selection.anchor = self.selection.anchor.and_then(id).and_then(at);
         }
+        self.download_bytes = None; // Wait for the next scan instead of showing an outdated size.
         self.downloads = Some(new);
     }
 
@@ -1339,6 +1350,8 @@ impl App {
         self.ratings.reset();
         self.related.sync_account(self.backend.api().epoch());
         self.suggested.sync_account(self.backend.api().epoch());
+        let recovering = v && !self.logged_in && self.limited_start;
+        self.limited_start = false;
         self.logged_in = v;
         super::saved::reset(v);
         self.library_removals = Default::default();
@@ -1370,7 +1383,9 @@ impl App {
         self.liked.clear();
         // The playlists kept downloaded are the last account's (or channel's), maybe its
         // private ones: they aren't loaded for this one. What's downloaded stays.
-        self.kept_downloaded.clear();
+        if !recovering {
+            self.kept_downloaded.clear();
+        }
         for (_, pending) in self.kept_pending.drain() {
             pending.cancel();
         }
@@ -1402,7 +1417,17 @@ impl App {
             self.request_liked(false);
             self.backend.request(Req::Account);
         }
-        self.toast(if v { crate::tr!("status-signed-in") } else { crate::tr!("status-signed-out") });
+        if recovering {
+            // Don't cut off a download that is playing. Keep the saved queue for
+            // the next launch in that case, or restore it paused now.
+            if !self.playing() && !self.jam.active() && let Some(json) = self.protected_queue.take() {
+                self.restore_session(&json);
+                self.prefetch_restored();
+            }
+        } else {
+            self.protected_queue = None;
+            self.toast(if v { crate::tr!("status-signed-in") } else { crate::tr!("status-signed-out") });
+        }
     }
 
     /// Whether the page is still waiting for its first data.

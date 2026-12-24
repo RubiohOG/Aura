@@ -67,13 +67,25 @@ impl App {
     }
 
     pub(super) fn start_sign_in(&self, ctx: &egui::Context) {
+        #[cfg(target_os = "macos")]
+        if self.backend.account_unavailable() {
+            self.backend.retry_keychain(true);
+            return;
+        }
         if self.signing_in.swap(true, Ordering::Relaxed) {
             return;
         }
         let (backend, busy, ctx) = (self.backend.clone(), self.signing_in.clone(), ctx.clone());
-        crate::login::spawn(crate::login::Site::Google, self.backend.login_profile(), move |outcome| {
+        let epoch = backend.api().epoch();
+        let profile = backend.login_profile();
+        #[cfg(target_os = "macos")]
+        let profile = profile.with_file_name(format!("webview-login-{}", uuid::Uuid::new_v4()));
+        crate::login::spawn(crate::login::Site::Google, profile.clone(), move |outcome| {
+            #[cfg(target_os = "macos")]
+            crate::login::forget(&profile);
             match outcome {
-                crate::login::Outcome::Cookie(c) => backend.request(Req::SetCookie(c)),
+                crate::login::Outcome::Cookie(c) if backend.api().epoch() == epoch => backend.request(Req::SetCookie(c)),
+                crate::login::Outcome::Cookie(_) => {}
                 crate::login::Outcome::Cancelled => {}
                 crate::login::Outcome::Failed(e) => backend.report_error(crate::tr!("login-failed", error = e.as_str())),
             }

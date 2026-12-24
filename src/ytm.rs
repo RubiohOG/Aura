@@ -1781,6 +1781,7 @@ fn panel_page(panel: &Value) -> (Vec<(Track, bool)>, Option<String>) {
     (tracks, token)
 }
 
+#[derive(Default)]
 pub struct Charts {
     /// Most played songs, when the chart page has a songs shelf.
     pub top: Vec<Track>,

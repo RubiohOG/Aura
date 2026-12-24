@@ -15,6 +15,19 @@ pub fn pointer_on(resp: &Response) -> bool {
     resp.contains_pointer() && resp.ctx.input(|i| i.pointer.latest_pos()).and_then(|p| resp.ctx.layer_id_at(p)).is_none_or(|l| l == resp.layer_id)
 }
 
+/// Announce the action the button will perform, including after a slider change.
+pub(super) fn mute_label(volume: f32) -> &'static str {
+    if volume > 0.0 { crate::tr!("ui-mute") } else { crate::tr!("ui-unmute") }
+}
+
+#[test]
+fn mute_label_tracks_the_available_action() {
+    assert_eq!(mute_label(0.0), crate::tr!("ui-unmute"));
+    assert_eq!(mute_label(0.01), crate::tr!("ui-mute"));
+    assert_eq!(mute_label(1.0), crate::tr!("ui-mute"));
+    assert_ne!(mute_label(0.0), mute_label(1.0));
+}
+
 pub fn named(resp: Response, name: &str) -> Response {
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
     resp
@@ -682,6 +695,11 @@ pub fn pill(ui: &mut Ui, label: &str, glyph: Option<char>, primary: bool) -> Res
     pill_button(ui, label, glyph, primary, true, None).0
 }
 
+/// Secondary actions in a compact header still expose their keyboard and VoiceOver label.
+pub(super) fn round_action(ui: &mut Ui, label: &str, glyph: char) -> Response {
+    pill_button(ui, label, Some(glyph), false, false, None).0.on_hover_text(label)
+}
+
 /// How wide `pill` draws this label, for centering a row of them.
 pub fn pill_width(ui: &Ui, label: &str, glyph: Option<char>) -> f32 {
     let text = galley(ui, label, theme::semibold(14.0), Color32::PLACEHOLDER, f32::INFINITY);
@@ -1240,7 +1258,9 @@ pub fn card(ui: &mut Ui, c: &Card, width: f32, liked: bool, pin: Option<Side>, a
 /// [`card`] with an explicit image size (`size.x × size.y`), using 16:9 framing when `wide`.
 pub fn card_sized(ui: &mut Ui, c: &Card, size: Vec2, wide: bool, liked: bool, pin: Option<Side>, acts: &mut Vec<Action>) {
     let (width, img_h) = (size.x, size.y);
-    let height = img_h + 58.0;
+    let portrait = c.round && matches!(c.target, Target::Artist(_)) && crate::preset::rubioh::enabled()
+        && !theme::light() && crate::preset::active().chrome.bar_experiment.is_some();
+    let height = img_h + if portrait { 34.0 } else { 58.0 };
     let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
     if !ui.is_rect_visible(rect) {
         return;
@@ -1328,9 +1348,10 @@ pub fn card_sized(ui: &mut Ui, c: &Card, size: Vec2, wide: bool, liked: bool, pi
         play_hit = p.clicked();
     }
     let tcolor = theme::text();
-    let title = galley_wrapped(ui, &c.title, theme::weighted(cl.title_weight, cl.title_px), tcolor, width, 2);
+    let title = galley_wrapped(ui, &c.title, theme::weighted(cl.title_weight, cl.title_px), tcolor, width, if portrait { 1 } else { 2 });
     let title_h = title.size().y;
-    let title_pos = pos2(rect.left(), img.bottom() + 10.0);
+    let title_x = if portrait { rect.center().x - title.size().x * 0.5 } else { rect.left() };
+    let title_pos = pos2(title_x, img.bottom() + 10.0);
     galley_tipped(ui, title_pos, title, tcolor, &c.title);
     let sub_y = img.bottom() + 14.0 + title_h;
     // A playlist kept downloaded is marked at the start of its subtitle.
@@ -1338,9 +1359,12 @@ pub fn card_sized(ui: &mut Ui, c: &Card, size: Vec2, wide: bool, liked: bool, pi
     if mark_w > 0.0 {
         download_mark(ui, rect.left(), sub_y + 8.0, 1.0);
     }
-    linked_text(ui, pos2(rect.left() + mark_w, sub_y), &c.subtitle, &c.links, theme::regular(13.0), theme::with_alpha(theme::text_dim(), cl.subtitle_alpha), width - 36.0 - mark_w, acts);
+    if !portrait {
+        linked_text(ui, pos2(rect.left() + mark_w, sub_y), &c.subtitle, &c.links, theme::regular(13.0), theme::with_alpha(theme::text_dim(), cl.subtitle_alpha), width - 36.0 - mark_w, acts);
+    }
     // On the subtitle line, whose width leaves room for it, so a two-line title never sits under it.
-    let more_rect = Rect::from_center_size(pos2(rect.right() - 16.0, sub_y + 8.0), Vec2::splat(30.0));
+    let more_at = if portrait { img.right_top() + vec2(-15.0, 15.0) } else { pos2(rect.right() - 16.0, sub_y + 8.0) };
+    let more_rect = Rect::from_center_size(more_at, Vec2::splat(30.0));
     let more = more_button(ui, more_rect, resp.id.with("more"), crate::tr!("ui-options"));
     let behavior = if matches!(c.target, Target::Song(_)) { egui::PopupCloseBehavior::CloseOnClickOutside } else { egui::PopupCloseBehavior::CloseOnClick };
     menu_popup(&more).close_behavior(behavior).show(|ui| card_menu_contents(ui, c, liked, pin, acts));
@@ -2361,6 +2385,18 @@ pub fn track_row_with_artist_links(ui: &mut Ui, t: &Track, o: &RowOpts, video_id
         }
         None => &crate::preset::active().app.row_look,
     };
+    track_row_with_look(ui, t, o, video_id, acts, rl, None)
+}
+
+pub(super) fn track_row_with_look(
+    ui: &mut Ui,
+    t: &Track,
+    o: &RowOpts,
+    video_id: Option<&str>,
+    acts: &mut Vec<Action>,
+    rl: &crate::preset::RowLook,
+    rank: Option<usize>,
+) -> Response {
     let (rect, base) = ui.allocate_exact_size(vec2(ui.available_width(), rl.height), Sense::hover());
     if !ui.is_rect_visible(rect) {
         return base;
@@ -2425,7 +2461,7 @@ pub fn track_row_with_artist_links(ui: &mut Ui, t: &Track, o: &RowOpts, video_id
         checkbox(ui, base.id.with("pick"), pos2(x + 10.0, cy), on, resp.hovered(), resp.is_pointer_button_down_on());
         x += 30.0;
     }
-    let play_rect = if let Some(n) = o.number {
+    let number = if let Some(n) = o.number.or(rank) {
         let slot = Rect::from_center_size(pos2(x + 12.0, cy), vec2(24.0, 24.0));
         if bars {
             equalizer(ui, slot.shrink(4.0), o.time, bars_on, theme::with_alpha(o.accent, opacity));
@@ -2435,6 +2471,11 @@ pub fn track_row_with_artist_links(ui: &mut Ui, t: &Track, o: &RowOpts, video_id
             ui.painter().text(slot.center(), Align2::CENTER_CENTER, n.to_string(), theme::regular(14.0), theme::with_alpha(theme::text_dim(), opacity));
         }
         x += 36.0;
+        Some(slot)
+    } else {
+        None
+    };
+    let play_rect = if let Some(slot) = number.filter(|_| rank.is_none()) {
         slot
     } else {
         let img = Rect::from_min_size(pos2(x, cy - rl.thumb_px / 2.0), Vec2::splat(rl.thumb_px));
@@ -2449,7 +2490,7 @@ pub fn track_row_with_artist_links(ui: &mut Ui, t: &Track, o: &RowOpts, video_id
                 acts.push(Action::Play(vec![t.clone()], 0));
             }
         }
-        if bars {
+        if bars && rank.is_none() {
             ui.painter().rect_filled(img, tr, theme::shade(0.45));
             equalizer(ui, img.shrink(10.0), o.time, bars_on, Color32::WHITE);
         } else if h > 0.0 {
@@ -2457,7 +2498,7 @@ pub fn track_row_with_artist_links(ui: &mut Ui, t: &Track, o: &RowOpts, video_id
             play_triangle(ui, img.center(), 7.0, theme::with_alpha(Color32::WHITE, h));
         }
         x += rl.thumb_px + 14.0;
-        img
+        number.map_or(img, |slot| slot.union(img))
     };
     if resp.clicked_by(egui::PointerButton::Primary) {
         let on_play = o.selected.is_none()
@@ -3241,6 +3282,38 @@ pub fn shimmer_band(ui: &Ui, r: Rect, radius: f32, time: f64) {
 /// egui's spinner), then a quick fade-in. One already loaded just shows.
 pub fn paint_remote(ui: &Ui, url: &str, rect: Rect, radius: f32, uv: Rect, tint: Color32) {
     remote_shown(ui, url, rect, radius, uv, tint);
+}
+
+/// Fit the decoded image rather than the sizes advertised in a response. Those
+/// can describe the original banner even when the server sends a square.
+pub(super) fn banner(ui: &Ui, thumbs: &[Thumb], rect: Rect, radius: f32, y_focus: f32, tint: Color32) {
+    if ui.is_rect_visible(rect) && rect.is_positive()
+        && let Some(t) = thumbs.iter().max_by_key(|t| t.width)
+    {
+        remote_shown_with(ui, &t.url, rect, radius, tint, |size| banner_uv(size, rect.size(), y_focus));
+    }
+}
+
+fn banner_uv(image: Vec2, frame: Vec2, focus: f32) -> Rect {
+    if image.x.min(image.y) <= 0.0 || frame.x.min(frame.y) <= 0.0 {
+        return Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+    }
+    let scale = (frame.x / image.x).max(frame.y / image.y);
+    let visible = frame / (image * scale);
+    let origin = pos2((1.0 - visible.x) * 0.5, (1.0 - visible.y) * focus.clamp(0.0, 1.0));
+    Rect::from_min_size(origin, visible)
+}
+
+#[test]
+fn banners_crop_without_stretching_or_sampling_outside_the_photo() {
+    for image in [vec2(1600.0, 400.0), vec2(256.0, 256.0), vec2(350.0, 590.0)] {
+        for frame in [vec2(1080.0, 269.0), vec2(400.0, 256.0)] {
+            let area = banner_uv(image, frame, 0.28);
+            let size = area.size() * image;
+            assert!((size.x / size.y - frame.x / frame.y).abs() < 0.001);
+            assert!(area.min.x >= -1e-6 && area.min.y >= -1e-6 && area.max.x <= 1.00001 && area.max.y <= 1.00001);
+        }
+    }
 }
 
 /// [`paint_remote`], false when the image couldn't be had.

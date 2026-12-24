@@ -12,6 +12,9 @@ use egui::{TextureHandle, TextureOptions, Vec2};
 
 use crate::backend::Backend;
 
+#[cfg(target_os = "macos")]
+pub mod jpeg;
+
 /// A failed download is tried again when it's next needed after this long.
 const RETRY_AFTER: Duration = Duration::from_secs(30);
 /// Thumbnails up to this size are also kept on disk, so the next launch shows them at
@@ -227,6 +230,8 @@ impl BytesLoader for HttpImages {
 
 /// GPU memory the thumbnails may keep before the least recently drawn are dropped.
 const TEXTURE_BUDGET: usize = 64 * 1024 * 1024;
+/// Keep some recent artwork ready for a quick return to the full window.
+const MINI_BUDGET: usize = 8 * 1024 * 1024;
 /// A big picture (now playing's cover, a banner: 3.5 MB at 960 px) not drawn for this
 /// long is dropped even under the budget: one per song played would otherwise pile up
 /// until it. It comes back from the disk cache when it's next shown.
@@ -363,24 +368,36 @@ impl TextureLoader for Textures {
             });
             state.total_bytes -= removed;
         }
-        if state.total_bytes <= TEXTURE_BUDGET {
-            return;
-        }
-        // Oldest first; anything drawn in the last couple of frames stays.
-        let mut old: Vec<(u64, TextureKey)> = state.cache.iter().filter(|(_, t)| t.last_used + 2 < pass_index).map(|(k, t)| (t.last_used, k.clone())).collect();
-        old.sort_unstable();
-        for (_, key) in old {
-            if state.total_bytes <= TEXTURE_BUDGET * 3 / 4 {
-                break;
-            }
-            if let Some(t) = state.cache.remove(&key) {
-                state.total_bytes -= t.bytes;
-            }
-        }
+        state.trim_to(TEXTURE_BUDGET);
     }
 
     fn byte_size(&self) -> usize {
         self.state.lock().unwrap().total_bytes
+    }
+}
+
+impl Textures {
+    pub fn trim_for_mini(&self) {
+        self.state.lock().unwrap().trim_to(MINI_BUDGET);
+    }
+}
+
+impl TextureState {
+    fn trim_to(&mut self, budget: usize) {
+        if self.total_bytes <= budget {
+            return;
+        }
+        // Oldest first; anything drawn in the last couple of frames stays.
+        let mut old: Vec<_> = self.cache.iter().filter(|(_, t)| t.last_used + 2 < self.pass).map(|(k, t)| (t.last_used, k.clone())).collect();
+        old.sort_unstable();
+        for (_, key) in old {
+            if self.total_bytes <= budget * 3 / 4 {
+                break;
+            }
+            if let Some(t) = self.cache.remove(&key) {
+                self.total_bytes -= t.bytes;
+            }
+        }
     }
 }
 
@@ -421,6 +438,25 @@ mod cache_tests {
         TextureLoader::end_pass(&textures, 100);
         assert!(TextureLoader::byte_size(&textures) <= TEXTURE_BUDGET * 3 / 4);
         assert!(textures.state.lock().unwrap().cache.contains_key(&key("current")));
+    }
+
+    #[test]
+    fn mini_drops_old_page_covers_but_keeps_visible_art_even_over_budget() {
+        let ctx = egui::Context::default();
+        let textures = Textures::default();
+        insert(&textures, &ctx, "earlier", BIG * 3, 5);
+        insert(&textures, &ctx, "recent", BIG * 3, 80);
+        insert(&textures, &ctx, "current", BIG * 3, 99);
+        TextureLoader::end_pass(&textures, 100);
+        assert_eq!(TextureLoader::byte_size(&textures), BIG * 9);
+        textures.trim_for_mini();
+        assert_eq!(TextureLoader::byte_size(&textures), BIG * 6);
+        assert!(!textures.state.lock().unwrap().cache.contains_key(&key("earlier")));
+        insert(&textures, &ctx, "queue", BIG * 6, 98);
+        textures.trim_for_mini();
+        assert_eq!(TextureLoader::byte_size(&textures), BIG * 9);
+        let state = textures.state.lock().unwrap();
+        assert!(state.cache.contains_key(&key("current")) && state.cache.contains_key(&key("queue")));
     }
 
     #[test]

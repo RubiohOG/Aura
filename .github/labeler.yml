@@ -28,6 +28,7 @@
       - any-glob-to-any-file:
           - "src/{airplay,audio,dash,hls,media}.rs"
           - "src/{airplay,audio,hls,media}/**"
+          - src/backend/premium.rs
           - src/sing/**
           - "src/{awake,chromecast,destination,heatmap,hook,jsc,lookups,m4a,node,opus,quality,sources,sponsorblock,stream,video,webmusic,ytdlp}.rs"
           - "src/testdata/{flac-16-44.oga,opus-chirp.webm,opus.webm,ramp-16-44.flac,ramp-24-48.m4a,ramp-24-96.flac,ramp-24-96-dash.mp4,vorbis.ogg,vorbis.webm}"
@@ -41,6 +42,10 @@
           - "src/{appicon,art,backdrop,bidi,canvas,dock_icon,fullscreen,hotkeys,images,macos,occluded,preset,renderer,rtss,shader,theme,themes_site,tray,trim}.rs"
           - "src/ui/{arrive,autoscroll,bar_swipe,colorpick,comments,cover_fade,dev,hotkeys,mini,nowplaying,pace,palette,pointer_hide,row_drag,settings_file,shell,theme_store,titlebar,vector,wheel}.rs"
           - src/ui/mini/**
+          - "src/{images,preset}/**"
+          - "src/ui/{dev,discover,pages}/**"
+          - "src/ui/{discover,glass_bar,rubioh}.rs"
+          - "assets/icon/onda.*"
           - assets/themes/**
 
 "area: library":
@@ -64,6 +69,7 @@
           - "src/{deeplink,discord,elsewhere,jam,lastfm,link,listenbrainz,login,notify,open,remote,vault}.rs"
           - src/scrobble_*.rs
           - src/recognize/**
+          - "src/{vault,webmusic}/**"
           - "src/ui/{account,integrations,jam,presence,recognize}.rs"
 
 "area: packaging":

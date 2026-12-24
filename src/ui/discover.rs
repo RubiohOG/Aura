@@ -3,19 +3,24 @@ use super::{Action, App, Page, pages, widgets};
 use crate::backend::Req;
 use crate::model::{Card, Link, ShelfKind, Target, Thumb, Track};
 use crate::theme::{self, icon};
-use egui::{Color32, Rect, RichText, Sense, Ui, pos2, vec2};
-use std::collections::HashSet;
+use egui::{Color32, Rect, RichText, Sense, Ui, vec2};
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
+
+pub(super) mod explore;
 
 #[derive(Default)]
 pub(super) struct Discover {
     pub more: bool,
     ticket: u64,
+    releases_requested: Option<u64>,
     asked: Option<f64>,
     fallback: bool,
     recent: Vec<Track>,
+    plays: HashMap<String, u32>,
     albums: Vec<Card>,
     selection: Option<Selection>,
+    pub explore: Option<explore::Picks>,
 }
 
 impl Discover {
@@ -35,6 +40,7 @@ impl Discover {
 
     pub fn invalidate(&mut self) {
         self.selection = None;
+        self.explore = None;
     }
 
     /// A valid empty history supersedes any local data.
@@ -44,15 +50,20 @@ impl Discover {
         }
         self.fallback = tracks.is_none();
         self.recent = tracks.unwrap_or_default().into_iter().take(100).collect();
+        self.plays.clear();
         self.invalidate();
-        self.fallback
+        self.fallback || !self.recent.is_empty()
     }
 
-    pub fn local(&mut self, ticket: u64, tracks: Vec<Track>) {
-        if ticket == self.ticket && self.fallback {
-            self.recent = tracks;
-            self.invalidate();
+    pub fn local(&mut self, ticket: u64, local: crate::history::Recent) {
+        if ticket != self.ticket || (!self.fallback && self.recent.is_empty()) {
+            return;
         }
+        if self.fallback {
+            self.recent = local.tracks;
+        }
+        self.plays = local.plays;
+        self.invalidate();
     }
 
     pub fn releases(&mut self, ticket: u64, albums: Vec<Card>) {
@@ -85,7 +96,7 @@ fn by(artists: &[Link], thumbs: &[Thumb]) -> Option<Artist> {
 
 fn from_card(c: &Card) -> Option<Artist> {
     match &c.target {
-        Target::Artist(id) if !id.is_empty() && !c.title.is_empty() => Some(Artist {
+        Target::Artist(id) if !id.is_empty() && !c.title.trim().is_empty() => Some(Artist {
             id: id.clone(),
             name: c.title.clone(),
             thumbs: c.thumbs.clone(),
@@ -97,45 +108,81 @@ fn from_card(c: &Card) -> Option<Artist> {
     }
 }
 
-/// Prefer a recently heard subscription, then a different recommendation new
-/// to the listener. Prefer a portrait of that artist over album artwork.
-fn pair(recent: &[Track], followed: &[Card], suggestions: &[Artist]) -> Vec<Artist> {
-    let subs: Vec<_> = followed.iter().filter_map(from_card).collect();
-    let seen: HashSet<_> = recent
-        .iter()
-        .flat_map(|t| t.artists.iter().filter_map(|a| a.id.as_deref()))
-        .collect();
-    let usual = recent
-        .iter()
-        .filter_map(|t| by(&t.artists, &t.thumbs))
-        .min_by_key(|a| !subs.iter().any(|b| b.id == a.id));
-    let Some(left) = usual.or_else(|| suggestions.first().or(subs.first()).cloned()) else {
-        return vec![];
+const ARTIST_LIMIT: usize = 5;
+
+#[derive(Default)]
+struct ArtistGroups {
+    usual: Vec<Artist>,
+    recommended: Vec<Artist>,
+    // Rows after this index are subscriptions filling gaps in the history.
+    heard: usize,
+}
+
+impl ArtistGroups {
+    fn columns(&self) -> usize {
+        usize::from(!self.usual.is_empty()) + usize::from(!self.recommended.is_empty())
+    }
+}
+
+/// The history has an order, but no reliable timestamps. One place per
+/// distinct song, with shared credits counted once for each artist.
+fn ranked(recent: &[Track], plays: &HashMap<String, u32>) -> Vec<Artist> {
+    let mut positions = HashMap::new();
+    let mut songs = HashSet::new();
+    let mut candidates = Vec::new();
+    for (index, track) in recent.iter().enumerate() {
+        if track.id.is_empty() || !songs.insert(&track.id) {
+            continue;
+        }
+        let mut credited = HashSet::new();
+        for link in &track.artists {
+            let Some(id) = link.id.as_deref().filter(|s| !s.is_empty()) else { continue };
+            if link.name.trim().is_empty() || !credited.insert(id) {
+                continue;
+            }
+            let pos = *positions.entry(id).or_insert_with(|| {
+                let artist = Artist {
+                    id: id.to_owned(),
+                    name: link.name.clone(),
+                    thumbs: track.thumbs.clone(),
+                    portrait: false,
+                };
+                candidates.push((artist, index, 0_u32));
+                candidates.len() - 1
+            });
+            candidates[pos].2 += 1;
+        }
+    }
+    let score = |(a, index, titles): &(Artist, usize, u32)| {
+        let variety = *titles as f32 / (*titles as f32 + 2.0);
+        let recency = 10.0 / (10.0 + *index as f32);
+        let count = plays.get(&a.id).copied().unwrap_or_default() as f32;
+        // A loop on this Mac can break a tie, but cannot outweigh the other signals.
+        0.45 * variety + 0.35 * recency + 0.20 * count / (count + 5.0)
     };
-    let distinct = |a: &&Artist| a.id != left.id;
-    let right = suggestions
-        .iter()
-        .filter(distinct)
-        .min_by_key(|a| seen.contains(a.id.as_str()))
-        .cloned()
-        .or_else(|| subs.iter().find(distinct).cloned())
-        .or_else(|| recent.iter().filter_map(|t| by(&t.artists, &t.thumbs)).find(|a| a.id != left.id));
-    std::iter::once(left)
-        .chain(right)
-        .map(|a| {
-            suggestions
-                .iter()
-                .chain(&subs)
-                .find(|b| a.id == b.id && b.portrait)
-                .cloned()
-                .unwrap_or(a)
-        })
-        .collect()
+    candidates.sort_by(|a, b| score(b).total_cmp(&score(a)));
+    candidates.into_iter().take(ARTIST_LIMIT).map(|(a, _, _)| a).collect()
+}
+
+fn groups(recent: &[Track], plays: &HashMap<String, u32>, followed: &[Card], suggestions: &[Artist]) -> ArtistGroups {
+    let mut usual = ranked(recent, plays);
+    let heard = usual.len();
+    let mut used: HashSet<_> = usual.iter().map(|a| a.id.clone()).collect();
+    let subs: Vec<_> = followed.iter().filter(|c| matches!(c.target, Target::Artist(_))).filter_map(from_card).collect();
+    usual.extend(subs.iter().filter(|a| used.insert(a.id.clone())).take(ARTIST_LIMIT - heard).cloned());
+    let mut recommended: Vec<_> = suggestions.iter().filter(|a| used.insert(a.id.clone())).take(ARTIST_LIMIT).cloned().collect();
+    for a in usual.iter_mut().chain(&mut recommended).filter(|a| !a.portrait) {
+        if let Some(photo) = subs.iter().chain(suggestions).find(|b| b.id == a.id && b.portrait) {
+            a.thumbs.clone_from(&photo.thumbs);
+            a.portrait = true;
+        }
+    }
+    ArtistGroups { usual, recommended, heard }
 }
 
 #[derive(Default)]
 struct Selection {
-    artists: Vec<Artist>,
+    artists: ArtistGroups,
     tracks: Vec<Track>,
     albums: Vec<Card>,
     history: bool,
@@ -162,12 +209,15 @@ fn select(app: &App) -> Selection {
             if app.hidden_home.iter().any(|h| pages::same_home_section(h, &shelf.title)) {
                 continue;
             }
+            let suggest = !shelf.own && !shelf.speed_dial;
             match &shelf.kind {
                 ShelfKind::Songs {
                     tracks, episodes: false, ..
                 } => {
                     for t in tracks.iter().filter(|t| !hide || !t.explicit) {
-                        suggestions.extend(by(&t.artists, &t.thumbs));
+                        if suggest {
+                            suggestions.extend(by(&t.artists, &t.thumbs));
+                        }
                         if songs.len() < 30 {
                             songs.push(t.clone());
                         }
@@ -183,7 +233,9 @@ fn select(app: &App) -> Selection {
                                 songs.push(t.clone());
                             }
                         }
-                        suggestions.extend(from_card(c));
+                        if suggest {
+                            suggestions.extend(from_card(c));
+                        }
                     }
                 }
                 _ => {}
@@ -221,9 +273,10 @@ fn select(app: &App) -> Selection {
         .iter()
         .filter(|c| matches!(c.target, Target::Album(_)))
         .collect();
-    albums.sort_by_key(|c| !c.links.iter().any(|a| a.id.as_ref().is_some_and(|id| preferred.contains(id))));
+    // Home's order takes precedence over releases, before their personalized sort.
     suggestions.extend(albums.iter().filter_map(|c| from_card(c)));
-    let artists = pair(recent, followed, &suggestions);
+    let artists = groups(recent, &app.discover.plays, followed, &suggestions);
+    albums.sort_by_key(|c| !c.links.iter().any(|a| a.id.as_ref().is_some_and(|id| preferred.contains(id))));
     let albums = albums.into_iter().take(6).cloned().collect();
     Selection {
         artists,
@@ -248,14 +301,16 @@ fn prepared(app: &App) -> Option<Selection> {
     struct Sample {
         recent: Vec<Track>,
         artists: Vec<Card>,
+        #[serde(default)]
+        followed: Vec<Card>,
         albums: Vec<Card>,
     }
     let bytes = std::fs::read(app.backend.data_dir().join("discover-fixture.json")).ok()?;
     let data: Sample = serde_json::from_slice(&bytes).ok()?;
     let suggestions = data.artists.iter().filter_map(from_card).collect::<Vec<_>>();
     Some(Selection {
-        artists: pair(&data.recent, &[], &suggestions),
-        history: true,
+        artists: groups(&data.recent, &HashMap::new(), &data.followed, &suggestions),
+        history: !data.recent.is_empty(),
         hidden: app.hide_explicit,
         tracks: unique(&data.recent, app.hide_explicit),
         albums: data.albums.into_iter().take(6).collect(),
@@ -272,7 +327,14 @@ fn update(app: &mut App, ui: &Ui, now: f64) {
             return;
         }
     }
-    // Retry an unavailable history only while this page is visible.
+    refresh(app, ui, now);
+    if app.discover.selection.as_ref().is_none_or(|s| s.hidden != app.hide_explicit) {
+        app.discover.selection = Some(select(app));
+    }
+}
+
+// Both pages use the same history ticket, including when Explore opens first.
+fn refresh(app: &mut App, ui: &Ui, now: f64) {
     let d = &mut app.discover;
     let interval = if d.fallback { 60.0 } else { 900.0 };
     if d.asked.is_none_or(|t| now - t >= interval) {
@@ -281,100 +343,127 @@ fn update(app: &mut App, ui: &Ui, now: f64) {
         if app.logged_in {
             app.backend.request(Req::DiscoverHistory(d.ticket));
         }
-        if d.albums.is_empty() || !d.fallback {
-            app.backend.request(Req::DiscoverReleases(d.ticket));
-        }
+    }
+    if app.page == Page::Home && d.releases_requested != Some(d.ticket) && (d.albums.is_empty() || !d.fallback) {
+        d.releases_requested = Some(d.ticket);
+        app.backend.request(Req::DiscoverReleases(d.ticket));
     }
     if d.fallback
         && let Some(t) = d.asked
     {
         ui.ctx().request_repaint_after(Duration::from_secs_f64((t + 60.0 - now).max(0.1)));
     }
-    if d.selection.as_ref().is_none_or(|s| s.hidden != app.hide_explicit) {
-        let s = select(app);
-        if !app.offline && !app.discover.fallback {
-            for a in &s.artists {
-                if !a.portrait && !app.artist_pics.contains_key(&a.id) {
-                    app.artist_pics.insert(a.id.clone(), None);
-                    app.backend.request(Req::ArtistPicture {
-                        id: a.id.clone(),
-                        name: a.name.clone(),
-                    });
-                }
-            }
-        }
-        app.discover.selection = Some(s);
+}
+
+const COLUMN_GAP: f32 = 20.0;
+const COVER_GAP: f32 = 12.0;
+const CAPTION: f32 = 42.0;
+const SONG_GAP: f32 = 2.0;
+const MIN_COVER: f32 = 128.0;
+const THREE_COVERS: f32 = 3.0 * MIN_COVER + 2.0 * COVER_GAP;
+
+struct Layout {
+    split: bool,
+    columns: usize,
+    cover: f32,
+    song_height: f32,
+    artist_columns: usize,
+    artist_width: f32,
+}
+
+impl Layout {
+    // Use the page's actual content width. A docked drawer takes space, a floating one doesn't.
+    fn new(width: f32, tracks: usize, albums: usize, artists: usize, row_height: f32) -> Self {
+        let half = (width - COLUMN_GAP) * 0.5;
+        let split = tracks > 0 && albums > 0 && half >= THREE_COVERS;
+        let shelf = if split { half } else { width };
+        let columns = if tracks == 0 && albums == 6 && shelf >= 6.0 * 180.0 + 5.0 * COVER_GAP {
+            6
+        } else if shelf >= THREE_COVERS {
+            3
+        } else if shelf >= 2.0 * MIN_COVER + COVER_GAP {
+            2
+        } else {
+            1
+        };
+        let cover = ((shelf + COVER_GAP) / columns as f32 - COVER_GAP).max(0.0);
+        // Don't stretch a partial history across the height of two rows of releases.
+        let song_height = if split && tracks == 5 && albums > columns {
+            ((2.0 * (cover + CAPTION) + COVER_GAP - 4.0 * SONG_GAP) / 5.0).max(row_height)
+        } else {
+            row_height
+        };
+        let artist_columns = if artists > 1 && half >= 210.0 { 2 } else { 1 };
+        let artist_width = if artist_columns == 2 { half } else { width };
+        Self { split, columns, cover, song_height, artist_columns, artist_width }
     }
 }
 
-fn artist(ui: &mut Ui, a: &Artist, photo: Option<&str>, w: f32) -> bool {
-    let (r, resp) = ui.allocate_exact_size(vec2(w, w * 9.0 / 16.0), Sense::click());
-    let resp = widgets::named(resp, &a.name).on_hover_cursor(egui::CursorIcon::PointingHand);
-    if ui.is_rect_visible(r) {
-        let portrait = photo.map(|url| {
-            [Thumb {
-                url: url.to_owned(),
-                width: 544,
-                height: 544,
-            }]
-        });
-        let thumbs = portrait.as_ref().map_or(a.thumbs.as_slice(), |v| v.as_slice());
-        widgets::paint_cover_wide(ui, r, thumbs, 18.0, 1.0);
-        let painter = ui.painter();
-        painter.rect_filled(r, 18.0, Color32::from_black_alpha(if resp.hovered() { 20 } else { 45 }));
-        // Shade the lower half for legible type on bright covers.
-        let mut mesh = egui::Mesh::default();
-        for i in 0..=8u32 {
-            let (at, inset, alpha) = if i == 0 {
-                (r.top() + r.height() * 0.22, 0.0, 0)
-            } else {
-                let t = std::f32::consts::FRAC_PI_2 * (i - 1) as f32 / 7.0;
-                (
-                    r.bottom() - 18.0 + 17.5 * t.sin(),
-                    18.0 - 17.5 * t.cos(),
-                    (155.0 + 32.0 * t.sin()) as u8,
-                )
-            };
-            for x in [r.left() + inset, r.right() - inset] {
-                mesh.colored_vertex(pos2(x, at), Color32::from_black_alpha(alpha));
-            }
-            if i > 0 {
-                let k = i * 2;
-                mesh.add_triangle(k - 2, k - 1, k);
-                mesh.add_triangle(k - 1, k, k + 1);
-            }
-        }
-        painter.add(mesh);
-        painter.rect_stroke(
-            r,
-            18.0,
-            (1.0, theme::glass(if resp.hovered() { 0.42 } else { 0.14 })),
-            egui::StrokeKind::Inside,
-        );
-        let size = (w * 0.091).clamp(20.0, 34.0);
-        widgets::text_at(
-            ui,
-            r.left_bottom() + vec2(16.0, -size - 19.0),
-            &a.name,
-            theme::bold(size),
-            Color32::WHITE,
-            w - 54.0,
-        );
-        widgets::icon_at(
-            ui,
-            r.right_bottom() - vec2(24.0, 17.0 + size * 0.44),
-            icon::CHEVRON_RIGHT,
-            18.0,
-            Color32::WHITE,
-        );
-        widgets::focus_ring(ui, &resp, r, 18.0);
+const ARTIST_ROW: f32 = 66.0;
+
+fn artist_panel(
+    ui: &mut Ui,
+    label: &str,
+    artists: &[Artist],
+    heard: usize,
+    width: f32,
+    tone: Color32,
+    mut row: impl FnMut(&Ui, Rect, &Artist, bool),
+) {
+    ui.add_space(12.0);
+    let (heading, _) = ui.allocate_exact_size(vec2(width, 31.0), Sense::hover());
+    let size = if width < 270.0 { 17.0 } else { 21.0 };
+    widgets::text_at(ui, heading.left_center() - vec2(0.0, size * 0.6), label, theme::bold(size), theme::text(), width);
+    let (r, _) = ui.allocate_exact_size(vec2(width, ARTIST_ROW * artists.len() as f32), Sense::hover());
+    if !ui.is_rect_visible(r) {
+        return;
     }
-    resp.clicked()
+    let radius = 15.0;
+    let painter = ui.painter();
+    let base = theme::lerp_color(super::rubioh::BASE, Color32::from_rgb(35, 38, 48), 0.38);
+    let tint = theme::lerp_color(base, tone, 0.23);
+    painter.rect_filled(r, radius, base);
+    painter.rect_filled(r.with_max_x(r.left() + 2.0 * radius), radius, tint);
+    super::shell::hgradient(painter, r.with_min_x(r.left() + radius).with_max_x(r.right() - radius), tint, base);
+    painter.rect_stroke(r, radius, (1.0, theme::glass(0.12)), egui::StrokeKind::Inside);
+    for (index, artist) in artists.iter().enumerate() {
+        let item = Rect::from_min_size(r.min + vec2(0.0, ARTIST_ROW * index as f32), vec2(width, ARTIST_ROW));
+        if ui.is_rect_visible(item) {
+            if index > 0 {
+                painter.hline(item.left() + 69.0..=item.right() - 13.0, item.top(), (1.0, theme::glass(0.09)));
+            }
+            row(ui, item, artist, index >= heard);
+        }
+    }
+}
+
+fn artist(ui: &Ui, r: Rect, a: &Artist, photo: Option<&str>, following: bool) -> bool {
+    let resp = ui.interact(r, ui.make_persistent_id(("discover-artist", &a.id)), Sense::click());
+    let resp = widgets::named(resp, &a.name).on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.hovered() {
+        ui.painter().rect_filled(r.shrink(3.0), 12.0, theme::glass(0.08));
+    }
+    let portrait = photo.map(|url| [Thumb { url: url.to_owned(), width: 544, height: 544 }]);
+    let thumbs = portrait.as_ref().map_or(a.thumbs.as_slice(), |v| v.as_slice());
+    let avatar = Rect::from_center_size(r.left_center() + vec2(35.0, 0.0), vec2(44.0, 44.0));
+    widgets::paint_cover(ui, avatar, thumbs, 22.0, 1.0);
+    ui.painter().circle_stroke(avatar.center(), 22.0, (1.0, theme::glass(0.16)));
+    let size = if r.width() < 270.0 { 15.0 } else { 18.0 };
+    let width = (r.width() - 107.0).max(0.0);
+    let pos = r.left_center() + vec2(69.0, if following { -19.0 } else { -size * 0.6 });
+    widgets::text_at(ui, pos, &a.name, theme::bold(size), theme::text(), width);
+    if following {
+        widgets::text_at(ui, pos + vec2(0.0, 23.0), crate::tr!("rubioh-following"), theme::regular(12.0), theme::text_dim(), width);
+    }
+    widgets::icon_at(ui, r.right_center() - vec2(21.0, 0.0), icon::CHEVRON_RIGHT, 17.0, theme::text());
+    widgets::focus_ring(ui, &resp, r.shrink(2.0), 12.0);
+    resp.on_hover_text(&a.name).clicked()
 }
 
 fn section(ui: &mut Ui, label: &str, link: Option<Page>, acts: &mut Vec<Action>) {
     ui.add_space(12.0);
-    ui.horizontal(|ui| {
+    // Reserve the chevron's height even when the heading has no destination.
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), 31.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
         ui.label(RichText::new(label).font(theme::bold(21.0)));
         if let Some(page) = link
             && widgets::icon_button(ui, icon::CHEVRON_RIGHT, 15.0, label, false).clicked()
@@ -385,7 +474,7 @@ fn section(ui: &mut Ui, label: &str, link: Option<Page>, acts: &mut Vec<Action>)
 }
 
 fn album(ui: &mut Ui, c: &Card, w: f32) -> bool {
-    let (r, hit) = ui.allocate_exact_size(vec2(w, w + 42.0), Sense::click());
+    let (r, hit) = ui.allocate_exact_size(vec2(w, w + CAPTION), Sense::click());
     let hit = widgets::named(hit, &c.title).on_hover_cursor(egui::CursorIcon::PointingHand);
     if ui.is_rect_visible(r) {
         let cover = Rect::from_min_size(r.min, vec2(w, w));
@@ -440,18 +529,13 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, now: f64) -> bool {
     let Some(s) = app.discover.selection.as_ref() else {
         return false;
     };
-    if !s.artists.is_empty() {
-        let w = (ui.available_width() - 14.0 * (s.artists.len() - 1) as f32) / s.artists.len() as f32;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 14.0;
-            for a in &s.artists {
-                let photo = app.artist_pics.get(&a.id).and_then(|p| p.as_ref()).map(|p| p.url.as_str());
-                if artist(ui, a, photo, w.min(490.0)) {
-                    app.actions.push(Action::Open(Target::Artist(a.id.clone())));
-                }
-            }
-        });
-    }
+    let base = &crate::preset::active().app.row_look;
+    let layout = Layout::new(ui.available_width(), s.tracks.len(), s.albums.len(), s.artists.columns(), base.height);
+    let look = crate::preset::RowLook {
+        height: layout.song_height,
+        thumb_px: base.thumb_px.max((layout.song_height * 0.6).min(64.0)),
+        ..base.clone()
+    };
     let tracks = |ui: &mut Ui, acts: &mut Vec<Action>| {
         let local = s.history && app.discover.fallback;
         let heading = if local {
@@ -468,12 +552,12 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, now: f64) -> bool {
             acts,
         );
         ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.spacing_mut().item_spacing.y = SONG_GAP;
             for (i, t) in s.tracks.iter().enumerate() {
                 let available = !(local || app.offline) || crate::downloads::is_listed(t);
                 let mut opts = rows.opts(&app.liked, t, None, false);
                 opts.plays_col = false;
-                let resp = ui.add_enabled_ui(available, |ui| widgets::track_row(ui, t, &opts, acts)).inner;
+                let resp = ui.add_enabled_ui(available, |ui| widgets::track_row_with_look(ui, t, &opts, None, acts, &look, None)).inner;
                 if !available {
                     resp.on_disabled_hover_text(crate::tr!("rubioh-offline"));
                 } else if widgets::row_activated(ui, &resp, rows.transfer_pick) {
@@ -490,22 +574,22 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, now: f64) -> bool {
     };
     let releases = |ui: &mut Ui, acts: &mut Vec<Action>| {
         section(ui, crate::tr!("rubioh-releases"), Some(Page::NewReleases), acts);
-        let cols = 3;
-        let w = ((ui.available_width() - 12.0 * (cols - 1) as f32) / cols as f32).min(188.0);
-        for row in s.albums.chunks(cols) {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 12.0;
-                for card in row {
-                    if album(ui, card, w) {
-                        acts.push(Action::Open(card.target.clone()));
-                    }
-                }
-            });
-        }
-    };
-    if !s.tracks.is_empty() && !s.albums.is_empty() && ui.available_width() >= 560.0 {
         ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.x = 20.0;
+            ui.spacing_mut().item_spacing = vec2(COVER_GAP, COVER_GAP);
+            for row in s.albums.chunks(layout.columns) {
+                ui.horizontal(|ui| {
+                    for card in row {
+                        if album(ui, card, layout.cover) {
+                            acts.push(Action::Open(card.target.clone()));
+                        }
+                    }
+                });
+            }
+        });
+    };
+    if layout.split {
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.x = COLUMN_GAP;
             ui.columns(2, |cols| {
                 cols[0].spacing_mut().item_spacing.x = 6.0;
                 cols[1].spacing_mut().item_spacing.x = 6.0;
@@ -521,7 +605,51 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, now: f64) -> bool {
             releases(ui, &mut app.actions);
         }
     }
-    if app.load_failed || (s.artists.is_empty() && s.tracks.is_empty() && s.albums.is_empty()) {
+    if s.artists.columns() > 0 {
+        let tones = super::glass_bar::reflection_colors(app, ui);
+        let groups = &s.artists;
+        let usual = if groups.heard < groups.usual.len() {
+            crate::tr!("rubioh-your-artists")
+        } else {
+            crate::tr!("rubioh-on-repeat")
+        };
+        let panels = [
+            (usual, &groups.usual, groups.heard),
+            (crate::tr!("rubioh-recommended-artists"), &groups.recommended, groups.recommended.len()),
+        ];
+        let mut draw = |ui: &mut Ui, index: usize| {
+            let (label, artists, heard) = panels[index];
+            if artists.is_empty() {
+                return;
+            }
+            // Keep at most one portrait lookup per panel. The rest can use the
+            // thumbnails already in Home, subscriptions or the shared cache.
+            let lookup = artists.iter().find(|a| !a.portrait).map(|a| &a.id);
+            artist_panel(ui, label, artists, heard, layout.artist_width, tones[index], |ui, rect, a, following| {
+                if !app.offline && !app.discover.fallback && lookup == Some(&a.id) && !app.artist_pics.contains_key(&a.id) {
+                    app.artist_pics.insert(a.id.clone(), None);
+                    app.backend.request(Req::ArtistPicture { id: a.id.clone(), name: a.name.clone() });
+                }
+                let photo = app.artist_pics.get(&a.id).and_then(|p| p.as_ref()).map(|p| p.url.as_str());
+                if artist(ui, rect, a, photo, following) {
+                    app.actions.push(Action::Open(Target::Artist(a.id.clone())));
+                }
+            });
+        };
+        if layout.artist_columns == 2 {
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.x = COLUMN_GAP;
+                ui.columns(2, |cols| {
+                    draw(&mut cols[0], 0);
+                    draw(&mut cols[1], 1);
+                });
+            });
+        } else {
+            draw(ui, 0);
+            draw(ui, 1);
+        }
+    }
+    if app.load_failed || (s.artists.columns() == 0 && s.tracks.is_empty() && s.albums.is_empty()) {
         if app.load_failed || app.home_loading {
             pages::placeholder(app, ui, now, 2, 140.0);
         } else {
@@ -534,6 +662,46 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, now: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn music_and_artists_finish_on_the_same_grid() {
+        for width in [836.0, 964.0, 1080.0, 1644.0, 1644.5] {
+            let grid = Layout::new(width, 5, 6, 2, 56.0);
+            assert!(grid.split);
+            assert_eq!(grid.columns, 3);
+            let shelf = 3.0 * grid.cover + 2.0 * COVER_GAP;
+            assert!((shelf - grid.artist_width).abs() < 0.01);
+            assert!((2.0 * shelf + COLUMN_GAP - width).abs() < 0.01);
+            let songs = 5.0 * grid.song_height + 4.0 * SONG_GAP;
+            let releases = 2.0 * (grid.cover + CAPTION) + COVER_GAP;
+            assert!((songs - releases).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn a_docked_panel_keeps_the_covers_readable() {
+        for (width, columns, artists) in [(835.0, 3, 2), (624.0, 3, 2), (460.0, 3, 2), (400.0, 2, 1), (250.0, 1, 1)] {
+            let grid = Layout::new(width, 5, 6, 2, 56.0);
+            assert!(!grid.split);
+            assert_eq!(grid.columns, columns);
+            assert_eq!(grid.artist_columns, artists);
+            assert!(grid.cover >= MIN_COVER);
+            assert_eq!(grid.song_height, 56.0);
+            assert!(((grid.cover + COVER_GAP) * columns as f32 - COVER_GAP - width).abs() < 0.01);
+            assert!(((grid.artist_width + COLUMN_GAP) * artists as f32 - COLUMN_GAP - width).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn incomplete_overviews_do_not_reserve_an_empty_column_or_stretch_one_song() {
+        let releases = Layout::new(1644.0, 0, 6, 1, 56.0);
+        assert!(!releases.split);
+        assert_eq!(releases.columns, 6);
+        assert_eq!(releases.artist_width, 1644.0);
+        assert!(!Layout::new(1644.0, 5, 0, 0, 56.0).split);
+        assert_eq!(Layout::new(1644.0, 1, 6, 2, 56.0).song_height, 56.0);
+    }
+
     fn song(id: &str) -> Track {
         Track {
             id: id.into(),
@@ -556,34 +724,114 @@ mod tests {
         }
     }
 
+    fn ids(list: &[Artist]) -> Vec<&str> {
+        list.iter().map(|a| a.id.as_str()).collect()
+    }
+
     #[test]
-    fn known_subscription_and_unfamiliar_suggestion_take_priority() {
-        let suggestions = ["a", "b", "a", "c"].map(|id| from_card(&artist(id)).unwrap());
-        let chosen = pair(&[song("a"), song("b")], &[artist("b")], &suggestions);
-        assert_eq!(chosen.iter().map(|a| &*a.id).collect::<Vec<_>>(), ["b", "c"]);
-        assert_eq!(pair(&[], &[], &suggestions[..1]).len(), 1);
-        assert!(pair(&[], &[], &[]).is_empty());
-        let ordinary = pair(&[], &[], &suggestions);
-        assert_eq!(ordinary.len(), 2);
-        assert_ne!(ordinary[0].id, ordinary[1].id);
+    fn ten_distinct_artists_keep_known_and_new_suggestions_in_feed_order() {
+        let recent = ["a", "b", "c", "d", "e", "f"].map(song);
+        let suggestions = ["d", "f", "g", "a", "g", "h", "i", "j", "k"].map(|id| from_card(&artist(id)).unwrap());
+        let chosen = groups(&recent, &HashMap::new(), &[artist("h")], &suggestions);
+        assert_eq!(ids(&chosen.usual), ["a", "b", "c", "d", "e"]);
+        assert_eq!(chosen.heard, 5);
+        assert_eq!(ids(&chosen.recommended), ["f", "g", "h", "i", "j"]);
+    }
+
+    #[test]
+    fn each_visible_artist_opens_its_own_target() {
+        let recent = ["a", "b", "c", "d", "e"].map(song);
+        let suggestions = ["f", "g", "h", "i", "j"].map(|id| from_card(&artist(id)).unwrap());
+        let chosen = groups(&recent, &HashMap::new(), &[], &suggestions);
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(840.0, 480.0));
+        let render = |events| {
+            let mut rows = Vec::new();
+            let mut opened = Vec::new();
+            let raw = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            ctx.run_ui(raw, |ui| {
+                ui.columns(2, |cols| {
+                    for (col, artists) in cols.iter_mut().zip([&chosen.usual, &chosen.recommended]) {
+                        artist_panel(col, "Artists", artists, 5, 400.0, Color32::GRAY, |ui, r, a, followed| {
+                            rows.push(r.center());
+                            if super::artist(ui, r, a, None, followed) {
+                                opened.push(a.id.clone());
+                            }
+                        });
+                    }
+                });
+            }).textures_delta.clear();
+            (rows, opened)
+        };
+        let (rows, _) = render(vec![]);
+        assert_eq!(rows.len(), 10);
+        for (pos, expected) in rows.into_iter().zip("abcdefghij".chars()) {
+            let press = |pressed| egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            };
+            render(vec![egui::Event::PointerMoved(pos), press(true)]);
+            let (_, opened) = render(vec![press(false)]);
+            assert_eq!(opened, [expected.to_string()]);
+        }
+    }
+
+    #[test]
+    fn subscriptions_only_fill_missing_rows_and_never_repeat() {
+        let followed = ["b", "d", "d", "e", "f"].map(artist);
+        let suggestions = ["e", "a", "g", "g"].map(|id| from_card(&artist(id)).unwrap());
+        let chosen = groups(&["a", "b", "c"].map(song), &HashMap::new(), &followed, &suggestions);
+        assert_eq!(chosen.heard, 3);
+        assert_eq!(ids(&chosen.usual), ["a", "b", "c", "d", "e"]);
+        assert_eq!(ids(&chosen.recommended), ["g"]);
+        let empty = groups(&[], &HashMap::new(), &[], &suggestions);
+        assert!(empty.usual.is_empty());
+        assert_eq!(ids(&empty.recommended), ["e", "a", "g"]);
+        assert_eq!(empty.columns(), 1);
+        assert_eq!(groups(&[], &HashMap::new(), &[], &[]).columns(), 0);
+    }
+
+    #[test]
+    fn recency_variety_and_local_repeats_are_independent() {
+        let mut tracks = ["a", "b", "b"].map(song);
+        tracks[1].artists.push(song("b").artists.remove(0));
+        let counts = HashMap::from([("b".to_string(), 8), ("other".to_string(), 100)]);
+        assert_eq!(ids(&ranked(&tracks, &HashMap::new())), ["a", "b"]);
+        assert_eq!(ids(&ranked(&tracks, &counts)), ["b", "a"]);
+        tracks[2].id = "another song".into();
+        assert_eq!(ids(&ranked(&tracks, &HashMap::new())), ["b", "a"]);
+    }
+
+    fn local(id: &str) -> crate::history::Recent {
+        crate::history::Recent { tracks: vec![song(id)], plays: HashMap::from([(id.to_string(), 5)]) }
+    }
+
+    #[test]
+    fn local_counts_do_not_replace_remote_tracks() {
+        let mut d = Discover::default();
+        assert!(d.history(0, Some(vec![song("remote")])));
+        d.local(0, local("other"));
+        assert_eq!(d.recent[0].id, "remote");
+        assert_eq!(d.plays["other"], 5);
+        d.reset();
+        assert!(d.plays.is_empty());
     }
 
     #[test]
     fn stale_network_and_local_results_do_not_cross_accounts() {
         let mut d = Discover::default();
         assert!(d.history(0, None));
-        d.local(0, vec![song("a")]);
+        d.local(0, local("a"));
         assert_eq!(d.recent[0].id, "a");
         d = d.next();
-        d.local(0, vec![song("b")]);
+        d.local(0, local("b"));
         d.releases(0, vec![artist("c")]);
         assert!(!d.history(0, Some(vec![song("a")])));
         assert!(d.recent.is_empty() && d.albums.is_empty());
         assert!(d.history(1, None));
-        d.local(1, vec![song("new")]);
+        d.local(1, local("new"));
         assert!(!d.history(1, Some(vec![])));
-        d.local(1, vec![song("late")]);
-        assert!(d.recent.is_empty());
+        d.local(1, local("late"));
+        assert!(d.recent.is_empty() && d.plays.is_empty());
         assert!(!d.fallback);
     }
 

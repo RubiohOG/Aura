@@ -20,6 +20,8 @@ use cocoa::{
 use core_graphics::geometry::CGSize;
 
 use dispatch::{Queue, QueuePriority};
+#[cfg(target_os = "macos")]
+use objc::rc::{autoreleasepool, StrongPtr};
 use objc::{class, msg_send, sel, sel_impl};
 
 use crate::{MediaControlEvent, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig};
@@ -131,15 +133,35 @@ unsafe fn set_playback_metadata(metadata: MediaMetadata) {
         let _: () = msg_send!(now_playing, setObject: ns_number(duration.as_secs_f64())
                                               forKey: MPMediaItemPropertyPlaybackDuration);
     }
+    let _: () = msg_send!(media_center, setNowPlayingInfo: now_playing);
     if let Some(cover_url) = metadata.cover_url {
         let cover_url = cover_url.to_owned();
         Queue::global(QueuePriority::Default).exec_async(move || {
             load_and_set_playback_artwork(cover_url, prev_counter + 1);
         });
     }
-    let _: () = msg_send!(media_center, setNowPlayingInfo: now_playing);
 }
 
+#[cfg(target_os = "macos")]
+unsafe fn load_and_set_playback_artwork(url: String, for_counter: usize) {
+    autoreleasepool(|| {
+        let Some(artwork) = load_artwork(&url) else {
+            return;
+        };
+        // The player publishes metadata and position on the main thread. Check
+        // the generation there too, including time spent waiting for that thread.
+        let publish = ConcreteBlock::new(move || {
+            if GLOBAL_METADATA_COUNTER.load(Ordering::SeqCst) == for_counter {
+                set_playback_artwork(*artwork);
+            }
+        })
+        .copy();
+        let main: id = msg_send![class!(NSOperationQueue), mainQueue];
+        let _: () = msg_send![main, addOperationWithBlock: &*publish];
+    });
+}
+
+#[cfg(target_os = "ios")]
 unsafe fn load_and_set_playback_artwork(url: String, for_counter: usize) {
     let (image, size) = load_image_from_url(&url);
     let artwork = mp_artwork(image, size);
@@ -171,6 +193,8 @@ unsafe fn set_playback_progress(progress: Duration) {
 unsafe fn attach_command_handlers(handler: Arc<dyn Fn(MediaControlEvent)>) {
     let command_center: id = msg_send!(class!(MPRemoteCommandCenter), sharedCommandCenter);
 
+    // Lend each heap block to MediaPlayer, which copies it. Moving RcBlock
+    // through the Objective-C ABI would skip the Rust-side release on detach.
     // togglePlayPauseCommand
     let play_pause_handler = ConcreteBlock::new({
         let handler = handler.clone();
@@ -182,7 +206,7 @@ unsafe fn attach_command_handlers(handler: Arc<dyn Fn(MediaControlEvent)>) {
     .copy();
     let cmd: id = msg_send!(command_center, togglePlayPauseCommand);
     let _: () = msg_send!(cmd, setEnabled: YES);
-    let _: () = msg_send!(cmd, addTargetWithHandler: play_pause_handler);
+    let _: id = msg_send!(cmd, addTargetWithHandler: &*play_pause_handler);
 
     // playCommand
     let play_handler = ConcreteBlock::new({
@@ -195,7 +219,7 @@ unsafe fn attach_command_handlers(handler: Arc<dyn Fn(MediaControlEvent)>) {
     .copy();
     let cmd: id = msg_send!(command_center, playCommand);
     let _: () = msg_send!(cmd, setEnabled: YES);
-    let _: () = msg_send!(cmd, addTargetWithHandler: play_handler);
+    let _: id = msg_send!(cmd, addTargetWithHandler: &*play_handler);
 
     // pauseCommand
     let pause_handler = ConcreteBlock::new({
@@ -208,7 +232,7 @@ unsafe fn attach_command_handlers(handler: Arc<dyn Fn(MediaControlEvent)>) {
     .copy();
     let cmd: id = msg_send!(command_center, pauseCommand);
     let _: () = msg_send!(cmd, setEnabled: YES);
-    let _: () = msg_send!(cmd, addTargetWithHandler: pause_handler);
+    let _: id = msg_send!(cmd, addTargetWithHandler: &*pause_handler);
 
     // previousTrackCommand
     let previous_track_handler = ConcreteBlock::new({
@@ -221,7 +245,7 @@ unsafe fn attach_command_handlers(handler: Arc<dyn Fn(MediaControlEvent)>) {
     .copy();
     let cmd: id = msg_send!(command_center, previousTrackCommand);
     let _: () = msg_send!(cmd, setEnabled: YES);
-    let _: () = msg_send!(cmd, addTargetWithHandler: previous_track_handler);
+    let _: id = msg_send!(cmd, addTargetWithHandler: &*previous_track_handler);
 
     // nextTrackCommand
     let next_track_handler = ConcreteBlock::new({
@@ -234,7 +258,7 @@ unsafe fn attach_command_handlers(handler: Arc<dyn Fn(MediaControlEvent)>) {
     .copy();
     let cmd: id = msg_send!(command_center, nextTrackCommand);
     let _: () = msg_send!(cmd, setEnabled: YES);
-    let _: () = msg_send!(cmd, addTargetWithHandler: next_track_handler);
+    let _: id = msg_send!(cmd, addTargetWithHandler: &*next_track_handler);
 
     // changePlaybackPositionCommand
     let position_handler = ConcreteBlock::new({
@@ -251,10 +275,12 @@ unsafe fn attach_command_handlers(handler: Arc<dyn Fn(MediaControlEvent)>) {
     .copy();
     let cmd: id = msg_send!(command_center, changePlaybackPositionCommand);
     let _: () = msg_send!(cmd, setEnabled: YES);
-    let _: () = msg_send!(cmd, addTargetWithHandler: position_handler);
+    let _: id = msg_send!(cmd, addTargetWithHandler: &*position_handler);
 }
 
 unsafe fn detach_command_handlers() {
+    #[cfg(target_os = "macos")]
+    GLOBAL_METADATA_COUNTER.fetch_add(1, Ordering::SeqCst);
     let command_center: id = msg_send!(class!(MPRemoteCommandCenter), sharedCommandCenter);
 
     let cmd: id = msg_send!(command_center, togglePlayPauseCommand);
@@ -283,7 +309,10 @@ unsafe fn detach_command_handlers() {
 }
 
 unsafe fn ns_string(value: &str) -> id {
-    NSString::alloc(nil).init_str(value)
+    let string = NSString::alloc(nil).init_str(value);
+    #[cfg(target_os = "macos")]
+    let string = StrongPtr::new(string).autorelease();
+    string
 }
 
 unsafe fn ns_number(value: f64) -> id {
@@ -317,26 +346,35 @@ unsafe fn load_image_from_url(url: &str) -> (id, CGSize) {
 }
 
 #[cfg(target_os = "macos")]
-unsafe fn load_image_from_url(url: &str) -> (id, CGSize) {
+unsafe fn load_artwork(url: &str) -> Option<StrongPtr> {
     let url = ns_url(url);
+    if url == nil {
+        return None;
+    }
     let image: id = msg_send!(class!(NSImage), alloc);
     let image: id = msg_send!(image, initWithContentsOfURL: url);
-    let size: CGSize = msg_send!(image, size);
-    (image, CGSize::new(size.width, size.height))
+    if image == nil {
+        return None;
+    }
+    let image = StrongPtr::new(image);
+    let size: CGSize = msg_send![*image, size];
+    if !(size.width > 0.0 && size.height > 0.0) {
+        return None;
+    }
+
+    // The system can request the original image well after the download.
+    // The copied block owns it until MediaPlayer releases its last copy.
+    let handler =
+        ConcreteBlock::new(move |_size: CGSize| -> id { image.clone().autorelease() }).copy();
+    let artwork: id = msg_send!(class!(MPMediaItemArtwork), alloc);
+    let artwork: id = msg_send!(artwork, initWithBoundsSize: size
+                                         requestHandler: &*handler);
+    (artwork != nil).then(|| StrongPtr::new(artwork))
 }
 
 #[cfg(target_os = "ios")]
 unsafe fn mp_artwork(image: id, bounds: CGSize) -> id {
     let artwork: id = msg_send!(class!(MPMediaItemArtwork), alloc);
     let artwork: id = msg_send!(artwork, initWithImage: image);
-    artwork
-}
-
-#[cfg(target_os = "macos")]
-unsafe fn mp_artwork(image: id, bounds: CGSize) -> id {
-    let handler = ConcreteBlock::new(move |_size: CGSize| -> id { image }).copy();
-    let artwork: id = msg_send!(class!(MPMediaItemArtwork), alloc);
-    let artwork: id = msg_send!(artwork, initWithBoundsSize: bounds
-                                         requestHandler: handler);
     artwork
 }

@@ -111,17 +111,16 @@ impl App {
             && !ctx.input(|i| i.pointer.any_down() || !i.events.is_empty() || i.smooth_scroll_delta != egui::Vec2::ZERO)
     }
 
-    /// The horizontal mini player only shows the active line and progress.
-    /// Fades and input still request immediate frames while the strip is in use.
-    pub(super) fn calm_strip(&self, ctx: &egui::Context) -> bool {
+    /// The pill can sweep individual words. The strip only shows whole lines.
+    pub(super) fn calm_mini(&self, ctx: &egui::Context) -> bool {
         self.quiet_motion
-            && self.mini.showing()
-            && !super::mini::pill_active()
-            && !super::mini::video_active()
+            && self.mini.simple_progress()
             && self.immersive()
             && !self.buffering
             && self.art_blend >= 1.0
             && self.seek_drag.is_none()
+            && !(super::mini::pill_active() && self.mini.lyrics && self.lyric_choice().is_some_and(|s| s.sync == Sync::Word))
+            && !egui::Popup::is_any_open(ctx)
             && !ctx.input(|i| i.pointer.any_down() || !i.events.is_empty() || i.smooth_scroll_delta != egui::Vec2::ZERO)
     }
 
@@ -190,24 +189,19 @@ pub(super) fn surface(app: &App, ui: &Ui, rect: Rect, right: bool) {
     );
 }
 
-pub(super) fn mark(ui: &Ui, r: Rect) {
-    ui.painter().rect_filled(r, 9.0, Color32::from_rgb(220, 37, 54));
-    ui.painter()
-        .rect_stroke(r, 9.0, (1.0, theme::glass(0.22)), egui::StrokeKind::Inside);
-    widgets::icon_at(ui, r.center(), icon::MUSIC, 19.0, Color32::WHITE);
-}
-
-pub(super) fn title(ui: &mut Ui) -> Rect {
+pub(super) fn title(ui: &mut Ui, center_y: f32) -> Rect {
+    use egui::emath::GuiRounding as _;
     let (r, _) = ui.allocate_exact_size(vec2(120.0, 36.0), Sense::hover());
-    widgets::text_at(ui, r.min, crate::tr!("rubioh-brand"), theme::bold(18.0), theme::text(), r.width());
-    widgets::text_at(
-        ui,
-        r.min + vec2(0.0, 21.0),
-        crate::tr!("rubioh-byline"),
-        theme::regular(12.0),
-        theme::text_dim(),
-        r.width(),
-    );
+    let name = widgets::galley(ui, crate::tr!("rubioh-brand"), theme::bold(20.0), theme::text(), r.width());
+    let byline = widgets::galley(ui, crate::tr!("rubioh-byline"), theme::regular(12.0), theme::text_dim(), r.width());
+    // Align the ink, including the descender in “by”, independently of font metrics.
+    let gap = 3.0;
+    let top = center_y - (name.mesh_bounds.height() + gap + byline.mesh_bounds.height()) * 0.5;
+    let lower = top + name.mesh_bounds.height() + gap;
+    for (line, y, color) in [(name, top, theme::text()), (byline, lower, theme::text_dim())] {
+        let pos = pos2(r.left(), y) - line.mesh_bounds.min.to_vec2();
+        ui.painter().galley(pos.round_to_pixels(ui.ctx().pixels_per_point()), line, color);
+    }
     r
 }
 
@@ -304,13 +298,30 @@ fn current_line(lines: &[crate::lyrics::Line], time: f64) -> Option<usize> {
 
 /// The strip intentionally displays just the active line. Falling back to
 /// metadata is preferable to showing timestamps from a previous track.
-pub(super) fn strip_line(app: &App) -> Option<&str> {
+pub(super) fn strip_line<'a>(app: &'a App, ctx: &egui::Context) -> Option<&'a str> {
     let (id, _) = app.lyrics.as_ref().filter(|(id, _)| Some(id.as_str()) == app.current_id())?;
     let song = app.lyric_choice().filter(|s| s.sync != Sync::None)?;
     let offset = app.lyric_prefs.offset(id, song.provider, song.sync == Sync::Word) + app.audio.status.lyric_latency().as_secs_f64();
     let time = app.audio.status.position_smooth().as_secs_f64() - offset;
+    wake_for_line(app, ctx, &song.lines, time);
     let line = &song.lines[current_line(&song.lines, time)?];
     (!line.instrumental && !line.text.is_empty()).then_some(line.text.as_str())
+}
+
+/// Use the same offset and playback clock as the text being painted, including
+/// the first line after silence. The progress bar may not move for another 500 ms.
+pub(super) fn wake_for_line(app: &App, ctx: &egui::Context, lines: &[crate::lyrics::Line], time: f64) {
+    if cfg!(target_os = "macos") && app.quiet_motion && app.immersive() && app.playing()
+        && let Some(wait) = next_line_in(lines, time, app.audio.status.speed() as f64)
+    {
+        ctx.request_repaint_after(wait);
+    }
+}
+
+fn next_line_in(lines: &[crate::lyrics::Line], time: f64, speed: f64) -> Option<std::time::Duration> {
+    let next = lines.partition_point(|line| f64::from(line.start) <= time * 1000.0);
+    let seconds = (f64::from(lines.get(next)?.start) / 1000.0 - time) / speed;
+    (0.0..=0.5).contains(&seconds).then(|| std::time::Duration::from_secs_f64(seconds.max(0.001)))
 }
 
 pub(super) fn lyrics(app: &mut App, ui: &mut Ui) {
@@ -425,6 +436,18 @@ mod tests {
         p.fit(760.0, true);
         assert_eq!(p.shown(true), Panel::Closed);
     }
+    #[test]
+    fn mini_wakes_for_the_next_distinct_verse_at_playback_speed() {
+        use std::time::Duration;
+        let lines = [1000, 1000, 1250, 4000].map(|start| crate::lyrics::Line { start, ..Default::default() });
+        assert_eq!(next_line_in(&lines, 0.75, 1.0), Some(Duration::from_millis(250)));
+        assert_eq!(next_line_in(&lines, 1.0, 2.0), Some(Duration::from_millis(125)));
+        assert_eq!(next_line_in(&lines, 1.0, 0.5), Some(Duration::from_millis(500)));
+        assert_eq!(next_line_in(&lines, 1.25, 1.0), None);
+        assert_eq!(next_line_in(&lines, 4.0, 1.0), None);
+        assert_eq!(next_line_in(&[], 0.0, 1.0), None);
+    }
+
     #[test]
     fn current_verse_tracks_seeking_in_both_directions() {
         let lines = [1000, 2500, 4800].map(|start| crate::lyrics::Line {

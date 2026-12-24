@@ -1,10 +1,10 @@
 [package]
 name = "ytm-rs"
-version = "0.5.0"
+version = "0.6.0-beta.1"
 edition = "2024"
 license = "GPL-3.0-only"
-repository = "https://github.com/grapedjuice/ytm-rs"
-description = "Native YouTube Music client"
+repository = "https://github.com/RubiohOG/yt-music-by-rubioh"
+description = "Aura by Rubioh, a native YouTube Music client for macOS based on Aeri"
 
 [dependencies]
 anyhow = "1.0.104"
@@ -124,6 +124,12 @@ openssl = { version = "0.10", features = ["vendored"] }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["coreml"] }
 # The login Keychain for the sign-ins.
 keyring = { version = "3.6.3", features = ["apple-native"] }
+# Checked operations on the existing file-based login Keychain, including deletion.
+security-framework = "3.7.0"
+security-framework-sys = "2.17.0"
+core-foundation = "0.10.1"
+# Clear temporary session keys and plaintext buffers. Already used by chacha20poly1305.
+zeroize = "1.9.1"
 # The traffic lights on the app's own top row (ui/titlebar.rs), the Dock icon (dock_icon.rs),
 # and the menu bar and the Dock's reopen (macos.rs).
 objc2 = "0.6"

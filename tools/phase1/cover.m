@@ -17,7 +17,9 @@ int main(int argc, char **argv) {
             if (pid != atoi(argv[1])) continue;
             CGRect frame;
             if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)info[(id)kCGWindowBounds],&frame)) continue;
-            if (frame.size.width!=1240 || frame.size.height!=780) continue;
+            if (!CGSizeEqualToSize(frame.size, CGSizeMake(1240,780)) &&
+                !CGSizeEqualToSize(frame.size, CGSizeMake(400,112)) &&
+                !CGSizeEqualToSize(frame.size, CGSizeMake(292,58))) continue;
             if (matches) return 3;
             target=[info[(id)kCGWindowNumber] intValue];
             rect=frame;

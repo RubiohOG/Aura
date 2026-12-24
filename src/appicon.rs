@@ -51,8 +51,12 @@ pub fn get(id: &str) -> &'static Variant {
 }
 
 impl Variant {
+    fn onda(&self) -> bool {
+        self.id == CLASSIC && cfg!(target_os = "macos") && crate::preset::rubioh::enabled()
+    }
+
     pub fn name(&self) -> &'static str {
-        (self.label)()
+        if self.onda() { crate::tr!("rubioh-onda") } else { (self.label)() }
     }
 
     pub fn badge_url(&self) -> String {
@@ -70,12 +74,16 @@ impl Variant {
         self.pick(size).1
     }
 
-    /// How wide [`Variant::entry`] is, in px.
-    pub fn entry_width(&self, size: u32) -> u32 {
-        self.pick(size).0
+    /// Onda has one master image. Prefilter it once per physical size so tiny
+    /// details survive minification. Other icons already have hand-sized entries.
+    pub fn texture_width(&self, size: u32) -> u32 {
+        if self.onda() { size.clamp(1, ICON_CANVAS) } else { self.pick(size).0 }
     }
 
     fn pick(&self, size: u32) -> (u32, &'static [u8]) {
+        if self.onda() {
+            return (ICON_CANVAS, include_bytes!("../assets/icon/onda.png"));
+        }
         let entries = ico_entries(self.ico);
         entries
             .iter()
@@ -133,7 +141,7 @@ impl Variant {
 
     /// Side, in px of the 256 px canvas, of the square the artwork is shrunk to for the Dock.
     fn dock_body(&self) -> u32 {
-        if self.id == CLASSIC { CLASSIC_BODY } else { DOCK_BODY }
+        if self.id == CLASSIC && !self.onda() { CLASSIC_BODY } else { DOCK_BODY }
     }
 }
 

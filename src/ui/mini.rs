@@ -45,6 +45,7 @@ const CLOSE: CloseButton = CloseButton::LikeFullWindow;
 /// From the work area's corner, the first time.
 const MARGIN: f32 = 16.0;
 const RATING_ICON_SIZE: f32 = 17.0;
+const RING_RADIUS: f32 = 18.5;
 /// Unison's credit shows at least this long before a song's end (or its crossfade), even
 /// when the last line is timed to the very end.
 const CREDIT_SECS: f64 = 6.0;
@@ -618,6 +619,7 @@ pub struct Mini {
     wanted: Option<bool>,
     /// When the current layout appeared, for its fade-in.
     shown_at: f64,
+    trim_pending: bool,
     /// The window is hidden while the pill turns back into the full window, so the frame
     /// Windows gives it again never shows at the pill's size. Shown when the switch ends.
     cloaked: bool,
@@ -716,6 +718,7 @@ impl Mini {
             switch: None,
             wanted: None,
             shown_at: f64::NEG_INFINITY,
+            trim_pending: false,
             cloaked: false,
             limits_scale: None,
             screens: SYSTEM,
@@ -943,6 +946,28 @@ impl Mini {
     /// The strip is showing (not mid-switch).
     pub fn showing(&self) -> bool {
         self.on && self.switch.is_none()
+    }
+
+    pub(super) fn simple_progress(&self) -> bool {
+        if !self.showing() || video_active() {
+            return false;
+        }
+        if cfg!(target_os = "macos") { !self.up_next && !self.card } else { !pill_active() }
+    }
+
+    /// Leave the page warm for a quick round trip. Once the mini player has
+    /// settled, its cover and any visible queue rows are the most recent draws.
+    pub(super) fn take_trim(&mut self, ctx: &egui::Context, now: f64) -> bool {
+        if !self.trim_pending || !self.showing() {
+            return false;
+        }
+        let remaining = 10.0 - (now - self.shown_at);
+        if remaining > 0.0 {
+            ctx.request_repaint_after(Duration::from_secs_f64(remaining));
+            return false;
+        }
+        self.trim_pending = false;
+        true
     }
 
     /// The pill is up, on the way back included (it's drawn until the window starts
@@ -1264,6 +1289,7 @@ impl Mini {
                 if done || waited > 0.4 {
                     log::info!("{}: {:?}{}", if to_mini { "mini player" } else { "full window" }, Place::current(ctx), if done { "" } else { " (timed out)" });
                     self.on = to_mini;
+                    self.trim_pending = cfg!(target_os = "macos") && to_mini && !video_active();
                     if !to_mini {
                         self.restored_max = self.full.take().filter(|(_, max)| *max).map(|(p, _)| p);
                     }
@@ -1461,6 +1487,13 @@ impl Mini {
         }
         let size = go_size(target, ctx.zoom_factor(), mini);
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+        // AppKit keeps 40 points of a titled test window on screen, but allows
+        // a borderless pill to stop painting off screen. Align both after the
+        // resize, including when restoring the large window.
+        #[cfg(target_os = "macos")]
+        if super::dev_var("YTM_BACKGROUND").is_some() {
+            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(40.0 / ctx.zoom_factor() - size.x, target.y / ppp)));
+        }
         if maximize {
             ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
             return Step::Settle(None);
@@ -1556,7 +1589,7 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
             if moving || busy { *at = now; }
             *at
         });
-        !busy && now - last >= super::pointer_hide::STILL_SECS
+        super::pointer_hide::controls_hidden(&ctx, last, now, busy)
     } else {
         false
     };
@@ -1626,7 +1659,7 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
         app.mini.set_up_next(&ctx, !up_next);
     }
 
-    if controls < 1.0 && app.mini.lyrics && let Some(line) = super::rubioh::strip_line(app) {
+    if controls < 1.0 && app.mini.lyrics && let Some(line) = super::rubioh::strip_line(app, &ctx) {
         let mut job = egui::text::LayoutJob::simple(line.to_owned(), theme::semibold(14.5), theme::text().gamma_multiply(1.0 - controls), text_w);
         job.wrap.max_rows = 2;
         let galley = ui.fonts_mut(|f| f.layout_job(job));
@@ -1649,7 +1682,7 @@ fn strip_transport(app: &mut App, ui: &mut Ui, now: f64, track: Option<&crate::m
     let ctx = ui.ctx().clone();
     // One group, centred under the text: like, dislike, previous, play, next, volume.
     let cy = art.bottom() - 17.0;
-    let show_dislike = app.rating_settings.player_button;
+    let show_dislike = app.rating_settings.show_player_button();
     let gap = if show_dislike { 36.0 } else { 44.0 };
     let cx = (x0 + x1) / 2.0 + if show_dislike { gap / 2.0 } else { 0.0 };
     let enabled = track.is_some();
@@ -1708,8 +1741,9 @@ fn strip_transport(app: &mut App, ui: &mut Ui, now: f64, track: Option<&crate::m
     let vpos = pos2(cx + 2.0 * gap, cy);
     let vresp = ui.interact(Rect::from_center_size(vpos, Vec2::splat(32.0)), ui.scope_id().with("mini-vol"), Sense::click());
     let pct = crate::tr!("player-volume-level", percent = (vol * 100.0).round());
-    let vresp = named(vresp, crate::tr!("ui-mute")).on_hover_text(pct).on_hover_cursor(egui::CursorIcon::PointingHand);
-    let vh = theme::anim_bool(&ctx, vresp.id.with("h"), vresp.hovered(), 0.15);
+    let vresp = named(vresp, widgets::mute_label(vol)).on_hover_text(pct).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let vh = theme::anim_bool(&ctx, vresp.id.with("h"), vresp.hovered() || vresp.has_focus(), 0.15);
+    widgets::focus_ring(ui, &vresp, vresp.rect, 16.0);
     ui.painter().circle_filled(vpos, 16.0, theme::glass(0.1 * vh));
     let vglyph = if vol == 0.0 { icon::VOLUME_X } else if vol < 0.5 { icon::VOLUME_1 } else { icon::VOLUME_2 };
     icon_at(ui, vpos, vglyph, 17.0, theme::lerp_color(theme::text_dim(), theme::text(), vh));
@@ -1956,12 +1990,12 @@ fn pill_row(app: &mut App, ui: &mut Ui, rect: Rect, reveal: f32, toast: Option<S
     let status = app.audio.status.clone();
     let total = song_length(app, track);
     let frac = if total > 0.0 { (status.position_smooth().as_secs_f32() / total).clamp(0.0, 1.0) } else { 0.0 };
-    ui.painter().circle_stroke(c, 18.5, egui::Stroke::new(2.0, theme::glass(0.2)));
+    ui.painter().circle_stroke(c, RING_RADIUS, egui::Stroke::new(2.0, theme::glass(0.2)));
     if frac > 0.0 {
         let steps = ((frac * 64.0).ceil() as usize).max(2);
         let pts = (0..=steps).map(|i| {
             let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * frac * i as f32 / steps as f32;
-            c + vec2(a.cos(), a.sin()) * 18.5
+            c + vec2(a.cos(), a.sin()) * RING_RADIUS
         });
         ui.painter().add(egui::Shape::Path(egui::epaint::PathShape::line(pts.collect(), egui::epaint::PathStroke::new(2.0, app.accent_color()))));
     }
@@ -2165,6 +2199,7 @@ fn pill_lyrics(app: &mut App, ui: &mut Ui, area: Rect, clip: Rect, now: f64) {
     let pos = app.audio.status.position_smooth().as_secs_f64() - app.audio.status.lyric_latency().as_secs_f64();
     let pos = app.lyric_clock.tick(pos, playing, now, app.audio.status.speed() as f64);
     let t = pos - app.lyric_prefs.offset(id, lyrics.provider, lyrics.sync == crate::lyrics::Sync::Word);
+    super::rubioh::wake_for_line(app, ui.ctx(), &lyrics.lines, t);
     let t_ms = (t * 1000.0) as i32;
     let has_line = lyrics.lines.iter().any(|l| !l.instrumental && !l.text.trim().is_empty() && l.start <= t_ms);
     if !has_line {
@@ -2235,7 +2270,9 @@ fn pill_lyrics(app: &mut App, ui: &mut Ui, area: Rect, clip: Rect, now: f64) {
         app.mini.pill_lyric_h = out.active_h;
     }
     if out.animating {
-        super::pace::repaint_after(ui.ctx(), Duration::from_millis(16));
+        // Keep the full cadence for word sweeps and interactive transitions.
+        let ms = if app.calm_mini(ui.ctx()) { 33 } else { 16 };
+        super::pace::repaint_after(ui.ctx(), Duration::from_millis(ms));
     }
     app.mini.pill_lyric_live = true;
 }
@@ -2541,7 +2578,7 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64) {
         app.toggle();
     }
     let x0 = art.right() + 14.0;
-    let show_dislike = app.rating_settings.player_button;
+    let show_dislike = app.rating_settings.show_player_button();
     let text_w = (rt - if show_dislike { 68.0 } else { 34.0 } - x0).max(20.0);
     match &track {
         Some(t) => {
@@ -2631,7 +2668,7 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64) {
     let vy = top + 232.0;
     let vol = app.audio.volume();
     let vglyph = if vol == 0.0 { icon::VOLUME_X } else if vol < 0.5 { icon::VOLUME_1 } else { icon::VOLUME_2 };
-    if button(ui, pos2(l + 6.0, vy), vglyph, 16.0, if vol == 0.0 { crate::tr!("ui-unmute") } else { crate::tr!("ui-mute") }, false) {
+    if button(ui, pos2(l + 6.0, vy), vglyph, 16.0, widgets::mute_label(vol), false) {
         toggle_mute(app, ui);
     }
     super::shell::volume_slider(app, ui, Rect::from_min_max(pos2(l + 30.0, vy - 10.0), pos2(rt, vy + 10.0)), "card-vol");
@@ -3029,6 +3066,24 @@ fn song_length(app: &App, track: Option<&crate::model::Track>) -> f32 {
     app.audio.status.duration().map(|d| d.as_secs_f32()).or(track.and_then(|t| t.duration).map(|d| d as f32)).unwrap_or(0.0)
 }
 
+/// One physical pixel of progress. Input, lyric changes and fades can all wake
+/// the window earlier. Keep a heartbeat even with unknown or very long tracks.
+pub(super) fn progress_gap(app: &App, ctx: &egui::Context) -> Duration {
+    if !cfg!(target_os = "macos") {
+        return Duration::from_millis(100);
+    }
+    let length = if pill_now() { std::f32::consts::TAU * RING_RADIUS } else { ctx.content_rect().width() };
+    pixel_gap(song_length(app, app.current()), length * ctx.pixels_per_point(), app.audio.status.speed())
+}
+
+fn pixel_gap(seconds: f32, pixels: f32, speed: f32) -> Duration {
+    let gap = seconds / (pixels * speed);
+    if !gap.is_finite() || gap <= 0.0 {
+        return Duration::from_millis(100);
+    }
+    Duration::from_secs_f32(gap.clamp(1.0 / 30.0, 0.5))
+}
+
 /// A line along the bottom; thicker on hover, with the time under the pointer.
 fn seek_line(app: &mut App, ui: &mut Ui, r: Rect, track: Option<&crate::model::Track>) {
     let status = app.audio.status.clone();
@@ -3076,6 +3131,31 @@ fn seek_line(app: &mut App, ui: &mut Ui, r: Rect, track: Option<&crate::model::T
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mini_progress_tracks_pixels_at_the_current_speed() {
+        assert_eq!(pixel_gap(200.0, 400.0, 1.0), Duration::from_millis(500));
+        assert_eq!(pixel_gap(200.0, 800.0, 1.0), Duration::from_millis(250));
+        assert_eq!(pixel_gap(200.0, 800.0, 2.0), Duration::from_millis(125));
+        assert_eq!(pixel_gap(3600.0, 116.0, 1.0), Duration::from_millis(500));
+        assert_eq!(pixel_gap(0.0, 400.0, 1.0), Duration::from_millis(100));
+        assert_eq!(pixel_gap(4.0, 800.0, 1.0).as_millis(), 33);
+    }
+
+    #[test]
+    fn mini_trims_once_only_after_settling() {
+        let mut mini = Mini::load(|_| None);
+        let ctx = egui::Context::default();
+        mini.shown_at = 5.0;
+        mini.trim_pending = true;
+        mini.on = true;
+        assert!(!mini.take_trim(&ctx, 14.9));
+        assert!(mini.take_trim(&ctx, 15.0));
+        assert!(!mini.take_trim(&ctx, 30.0));
+        mini.trim_pending = true;
+        mini.on = false;
+        assert!(!mini.take_trim(&ctx, 31.0));
+    }
 
     #[test]
     fn pill_falls_back_to_romanization_or_original_per_line() {

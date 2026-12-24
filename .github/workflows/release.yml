@@ -46,6 +46,8 @@ jobs:
   # The version to build, and for a nightly its build number, or whether there's
   # nothing new to build one from.
   prepare:
+    # This workflow publishes Aeri packages. Aura has its own source releases.
+    if: github.repository == 'grapedjuice/ytm-rs'
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.v.outputs.version }}

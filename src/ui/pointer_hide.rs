@@ -50,6 +50,24 @@ enum Pointer {
     Hidden,
 }
 
+/// Share the cursor's deadline with the player. A held control, menu or focus
+/// change will supply its own event. Don't keep waking a paused window for it.
+pub(super) fn controls_hidden(ctx: &egui::Context, since: f64, now: f64, busy: bool) -> bool {
+    match countdown(since, now, busy) {
+        Pointer::Shown => false,
+        Pointer::Hidden => true,
+        Pointer::Wait(secs) => {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(secs + 0.02));
+            false
+        }
+    }
+}
+
+fn countdown(since: f64, now: f64, busy: bool) -> Pointer {
+    let remaining = STILL_SECS - (now - since);
+    if busy { Pointer::Shown } else if remaining <= 0.0 { Pointer::Hidden } else { Pointer::Wait(remaining) }
+}
+
 /// From when it's been still (`since`), whether it may hide at all (`allowed`), and whether
 /// it moved, or something holds it, this frame (`stirred`).
 fn decide(since: &mut Option<f64>, allowed: bool, stirred: bool, now: f64) -> Pointer {
@@ -60,8 +78,7 @@ fn decide(since: &mut Option<f64>, allowed: bool, stirred: bool, now: f64) -> Po
     if stirred {
         *since = Some(now);
     }
-    let still = now - *since.get_or_insert(now);
-    if still >= STILL_SECS { Pointer::Hidden } else { Pointer::Wait(STILL_SECS - still) }
+    countdown(*since.get_or_insert(now), now, false)
 }
 
 /// After everything's drawn, so it wins over a hover's hand.
@@ -95,6 +112,16 @@ pub(super) fn after_frame(ctx: &egui::Context, fullscreen: bool, autoscroll: boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn controls_need_one_deadline_and_none_while_busy_or_hidden() {
+        assert_eq!(countdown(2.0, 4.25, false), Pointer::Wait(0.25));
+        assert_eq!(countdown(2.0, 4.5, false), Pointer::Hidden);
+        assert_eq!(countdown(2.0, 40.0, false), Pointer::Hidden);
+        assert_eq!(countdown(2.0, 4.25, true), Pointer::Shown);
+        assert_eq!(countdown(2.0, 40.0, true), Pointer::Shown);
+        assert_eq!(countdown(40.0, 40.0, false), Pointer::Wait(STILL_SECS));
+    }
 
     #[test]
     fn hides_after_staying_still() {

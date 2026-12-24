@@ -1,5 +1,7 @@
 # YT Music by Rubioh para macOS
 
+La [revisión Onda](onda.md) documenta los márgenes de 16 pt, las dos listas de artistas, el icono y las pruebas de la nueva versión. Los resultados siguientes corresponden a la versión anterior.
+
 ## Versión local de prueba · Ventana principal y modos experimentales
 
 La ventana principal del fork usa Rust y egui. Mantiene el motor de audio, la cola y la conexión a YouTube Music de Aeri. En el primer inicio se abre Discover en modo oscuro. La aplicación se ha probado en Apple Silicon. La barra y los dos paneles toman el color de la carátula actual. El desenfoque se puede activar en Apariencia.

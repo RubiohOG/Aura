@@ -37,6 +37,11 @@ pub(super) struct Settings {
 }
 
 impl Settings {
+    // Keep an existing preference intact when switching back to the original player.
+    pub fn show_player_button(&self) -> bool {
+        self.player_button && !crate::preset::rubioh::enabled()
+    }
+
     pub fn load(get: impl Fn(&str) -> Option<String>) -> Self {
         let on = |key| get(key).is_none_or(|v| v == "1");
         let number = |key| get(key).and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite());
@@ -499,7 +504,7 @@ impl App {
         }
         let liked_whole = self.lists.get(LIKED_MUSIC).is_some_and(|o| o.complete);
         let playing = self.ratings.playing.as_ref().map(|(id, _)| id.as_str());
-        let always = player_reads(&mut wanted, playing, listed.as_deref(), settings.player_button || self.remote_enabled, &self.liked, liked_whole);
+        let always = player_reads(&mut wanted, playing, listed.as_deref(), settings.show_player_button() || self.remote_enabled, &self.liked, liked_whole);
         if enabled {
             wanted.extend(visible);
         }

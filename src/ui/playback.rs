@@ -464,6 +464,10 @@ impl App {
         if !played {
             return;
         }
+        // An explicit choice after access returns replaces the protected queue.
+        if !self.backend.account_unavailable() {
+            self.protected_queue = None;
+        }
         super::jam::queue_replaced(self);
         self.drop_pending_play();
         self.picked = true;
@@ -1269,9 +1273,9 @@ impl App {
                 self.discover.reset();
                 self.toast(crate::tr!("settings-history-cleared"));
             }
-            Some(crate::history::Note::Recent(ticket, tracks)) => {
+            Some(crate::history::Note::Recent(ticket, local)) => {
                 if self.listening_on && !self.hide_explicit {
-                    self.discover.local(ticket, tracks);
+                    self.discover.local(ticket, local);
                 }
             }
             Some(crate::history::Note::Exported(n)) => self.toast(crate::tr!("settings-history-exported", count = n)),
@@ -1363,7 +1367,9 @@ impl App {
         {
             strip_home_videos(&mut h.shelves);
         }
-        super::HomeCache::store(self.backend.data_dir(), None);
+        if !self.backend.account_unavailable() {
+            super::HomeCache::store(self.backend.data_dir(), None);
+        }
         self.home_mood = false;
         self.request_home(None);
     }
@@ -1383,6 +1389,7 @@ impl App {
     }
 
     pub(super) fn set_hide_explicit(&mut self) {
+        self.discover.reset();
         self.queue.hide_explicit = self.hide_explicit;
         self.find.hide_explicit = self.hide_explicit;
         if !self.jam.guest() {

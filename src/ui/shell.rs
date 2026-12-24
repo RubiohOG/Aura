@@ -147,7 +147,7 @@ pub fn picture_wash(painter: &egui::Painter, rect: Rect, cr: egui::CornerRadius,
 }
 
 /// White, except its bottom right texel clear, for `picture_wash`.
-fn ramp_texture(ctx: &egui::Context) -> egui::TextureHandle {
+pub(super) fn ramp_texture(ctx: &egui::Context) -> egui::TextureHandle {
     let id = egui::Id::unique("picture-wash-ramp");
     if let Some(t) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
         return t;
@@ -687,21 +687,17 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
             ui.multiply_opacity(a);
         }
         let (r, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
-        // Aeri's own mark, whichever app icon is picked; on whole pixels, so it stays sharp.
+        // The default mark, whichever app icon is picked; on whole pixels, so it stays sharp.
         let ppp = ui.ctx().pixels_per_point();
         let mark = Rect::from_min_size(r.min.round_to_pixels(ppp), r.size().round_to_pixels(ppp));
-        if app.panels.enabled {
-            rubioh::mark(ui, mark);
-        } else {
-            super::pages::icon_at(ui, crate::appicon::get(crate::appicon::CLASSIC), mark);
-        }
+        super::pages::icon_at(ui, crate::appicon::get(crate::appicon::CLASSIC), mark);
         if cfg!(target_os = "macos") {
             ui.multiply_opacity(a);
         }
         ui.add_space(8.0);
         let logo = app.look().app.top_bar.clone();
         let text_r = if app.panels.enabled {
-            rubioh::title(ui)
+            rubioh::title(ui, mark.center().y)
         } else if logo.logo_text.is_empty() {
             ui.label(egui::RichText::new("Aeri").font(theme::bold(22.0)).color(theme::text())).rect
         } else {
@@ -806,7 +802,8 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
     nav(ui, icon::LIBRARY, crate::tr!("nav-library"), Page::Library(LibTab::Playlists), library, &mut go_to);
     if shortcuts {
         for (glyph, tab) in tabs {
-            nav(ui, glyph, tab.label(), Page::Library(tab), p == Page::Library(tab), &mut go_to);
+            let detail = matches!((&p, tab), (Page::Album(_), LibTab::Albums) | (Page::Artist(_), LibTab::Artists));
+            nav(ui, glyph, tab.label(), Page::Library(tab), p == Page::Library(tab) || detail, &mut go_to);
         }
     }
     let jam_label = match app.jam.member_count() {
@@ -834,12 +831,17 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
     // Each card is 6 pt and the gap egui leaves below its row, then the card: the transfer's
     // 58 pt, the update's 52.
     let card_h = |h: f32| 6.0 + ui.spacing().item_spacing.y + h;
-    let divider_h = if item.hide_divider { 0.0 } else { 1.0 + 16.0 + ui.spacing().item_spacing.y };
+    // On the shortest rail a second divider would run through Settings.
+    let divider = !item.hide_divider && (!app.panels.enabled || ui.available_height() >= nav_h + 60.0);
+    let divider_h = if divider { 1.0 + 16.0 + ui.spacing().item_spacing.y } else { 0.0 };
     let bottom_h = nav_h + 8.0 + divider_h + if transferring { card_h(58.0) } else { 0.0 } + if ready.is_some() { card_h(52.0) } else { 0.0 };
     let list_h = (ui.available_height() - bottom_h).max(0.0);
     let bars = if t > 0.0 { egui::scroll_area::ScrollBarVisibility::AlwaysHidden } else { egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded };
     ui.allocate_ui(vec2(ui.available_width(), list_h), |ui| {
         if !app.logged_in {
+            if app.panels.enabled && list_h < 38.0 {
+                return;
+            }
             // The Library page asks itself (all but Downloads, which needs no account): two
             // prompts side by side would be one too many.
             if matches!(&p, Page::Library(tab) if *tab != LibTab::Downloads) {
@@ -853,10 +855,10 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 if t < 0.5 {
                     ui.multiply_opacity(1.0 - 2.0 * t);
                     if !app.panels.enabled || list_h >= 85.0 {
-                        widgets::note(ui, crate::tr!("nav-sign-in-playlists"), egui::TextStyle::Body.resolve(ui.style()), theme::text_dim());
+                        widgets::note(ui, if app.backend.account_unavailable() { crate::tr!("settings-keychain-limited") } else { crate::tr!("nav-sign-in-playlists") }, egui::TextStyle::Body.resolve(ui.style()), theme::text_dim());
                         ui.add_space(8.0);
                     }
-                    if widgets::pill(ui, crate::tr!("nav-sign-in"), Some(icon::CIRCLE_USER), false).clicked() {
+                    if widgets::pill(ui, if app.backend.account_unavailable() { crate::tr!("settings-keychain-retry") } else { crate::tr!("nav-sign-in") }, Some(icon::CIRCLE_USER), false).clicked() {
                         app.start_sign_in(ui.ctx());
                     }
                 } else {
@@ -1017,7 +1019,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
             }
         });
     });
-    if !item.hide_divider {
+    if divider {
         ui.add_space(8.0);
         let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
         ui.painter().rect_filled(line, 0.0, theme::glass(0.08));
@@ -1222,6 +1224,41 @@ fn search_box_layout(
     (box_left - left_edge, width)
 }
 
+const PREMIUM_ICON: f32 = 26.0;
+const PREMIUM_PILL: f32 = 94.0;
+const PREMIUM_GAP: f32 = 10.0;
+
+/// Keep a useful typing area next to the badge, even with a docked panel.
+fn premium_badge_width(room: f32) -> f32 {
+    if room >= 320.0 + PREMIUM_PILL + PREMIUM_GAP { PREMIUM_PILL } else { PREMIUM_ICON }
+}
+
+fn premium_badge(ui: &mut Ui, info: &crate::quality::StreamInfo, width: f32, accent: Color32) {
+    ui.add_space(PREMIUM_GAP - ui.spacing().item_spacing.x);
+    let (r, resp) = ui.allocate_exact_size(vec2(width, PREMIUM_ICON), Sense::hover());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, info.origin_label()));
+    let ink = theme::lerp_color(accent, theme::text(), 0.62);
+    let painter = ui.painter();
+    painter.rect_filled(r, r.height() * 0.5, theme::with_alpha(accent, 0.14));
+    painter.rect_stroke(r, r.height() * 0.5, (1.0, theme::with_alpha(ink, 0.21)), egui::StrokeKind::Inside);
+    // A static waveform keeps the top bar still while playing.
+    let compact = width == PREMIUM_ICON;
+    let x = if compact { r.center().x } else { r.left() + 17.0 };
+    for (i, height) in [5.0, 10.0, 15.0, 8.0, 4.0].into_iter().enumerate() {
+        let center = pos2(x + (i as f32 - 2.0) * 3.0, r.center().y);
+        painter.rect_filled(Rect::from_center_size(center, vec2(2.0, height)), 1.0, ink);
+    }
+    if !compact {
+        text_at(ui, r.left_center() + vec2(30.0, -8.0), crate::tr!("ui-audio-premium-badge"), theme::semibold(12.5), ink, width - 37.0);
+    }
+    resp.on_hover_ui(|ui| {
+        ui.label(info.origin_label());
+        if let Some(details) = info.full() {
+            ui.label(details);
+        }
+    });
+}
+
 /// The least blur behind a frosted top row, in points: any less and song rows scrolled under
 /// the back and forward buttons stay sharp enough to read through them.
 const MIN_TOP_BLUR: f32 = 24.0;
@@ -1340,8 +1377,25 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) -> Rect {
 
         // Room for the account button, and the window buttons when they're over this row;
         // in a narrow window the box gives way rather than run under them.
-        let reserve = if in_notch { 0.0 } else { 50.0 } + super::titlebar::right_gap(ui.ctx(), ui.max_rect(), 20.0);
-        let narrowest = if super::titlebar::custom() { 120.0 } else { 240.0 };
+        let trailing = if app.panels.enabled { f32::from(crate::preset::rubioh::INSET) } else { 20.0 };
+        let mut reserve = if in_notch { 0.0 } else { 50.0 } + super::titlebar::right_gap(ui.ctx(), ui.max_rect(), trailing);
+        let mut narrowest: f32 = if super::titlebar::custom() { 120.0 } else { 240.0 };
+        // Use Song info's current-generation audio. Keep its space during pauses so
+        // the search field doesn't jump when playback resumes.
+        let premium = app
+            .current_id()
+            .filter(|_| crate::preset::rubioh::enabled() && !in_notch)
+            .and_then(|id| app.stream_info_for(id))
+            .filter(crate::quality::StreamInfo::is_premium);
+        let badge = premium.map(|info| {
+            if app.loading {
+                reserve += ui.spacing().interact_size.y + 14.0;
+            }
+            let width = premium_badge_width(ui.available_width() - reserve);
+            reserve += width + PREMIUM_GAP;
+            narrowest = narrowest.min((ui.available_width() - reserve).max(150.0));
+            (info, width)
+        });
         let sl = &app.look().app.search_look;
         let (lead, width) = search_box_layout(
             ui.max_rect().x_range(),
@@ -1512,10 +1566,16 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) -> Rect {
         }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add_space(super::titlebar::right_gap(ui.ctx(), ui.max_rect(), 20.0));
+            ui.add_space(super::titlebar::right_gap(ui.ctx(), ui.max_rect(), trailing));
             if !in_notch {
                 let (r, resp) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
                 account_button(app, ui, r, resp, 18.0);
+                if let Some((info, width)) = badge
+                    && !app.buffering
+                    && app.audio.status.started(app.generation)
+                {
+                    premium_badge(ui, &info, width, app.accent_color());
+                }
             }
             if app.loading {
                 ui.add_space(10.0);
@@ -1543,10 +1603,17 @@ fn account_button(app: &mut App, ui: &mut Ui, r: Rect, resp: egui::Response, rad
         ui.painter().circle_filled(r.center(), radius, theme::glass(0.12));
         icon_at(ui, r.center(), icon::USER, 18.0 * scale.max(0.75), theme::text_dim());
     }
+    #[cfg(target_os = "macos")]
+    let resp = if app.backend.api().keychain.pending().is_some() {
+        let center = r.center() + egui::vec2(radius * 0.7, radius * 0.7);
+        ui.painter().circle_filled(center, 4.5 * scale, theme::bg());
+        ui.painter().circle_filled(center, 3.2 * scale, Color32::from_rgb(245, 188, 87));
+        resp.on_hover_text(crate::tr!("settings-keychain-attention"))
+    } else {
+        resp
+    };
     if resp.clicked() {
-        app.settings_tab = super::pages::SettingsTab::Account;
-        app.settings_page = true;
-        app.actions.push(Action::Go(Page::Settings));
+        app.actions.push(Action::AccountSettings);
     }
 }
 
@@ -2411,7 +2478,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     // Where the song starts: at the left, or just right of the left-hand transport, the
     // middle of what's left then being about the bar's.
     let art_side = chrome.thumb_px.unwrap_or(full.height() - 26.0).clamp(28.0, 64.0);
-    let show_dislike = app.rating_settings.player_button;
+    let show_dislike = app.rating_settings.show_player_button();
     let song_tail = if show_dislike { 116.0 } else { 80.0 };
     // A disliked song keeps its red thumb: it's all that shows it, and the menu can't take it back.
     let disliked = show_dislike && app.playing_track().is_some_and(|t| app.ratings.get(&t.id) == Some(crate::ytm::SongRating::Dislike));
@@ -2931,8 +2998,10 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
         Rect::from_center_size(pos2(slider.left() - 18.0, cy), Vec2::splat(32.0))
     };
     let vglyph = if vol == 0.0 { icon::VOLUME_X } else if vol < 0.5 { icon::VOLUME_1 } else { icon::VOLUME_2 };
-    let mresp = named(ui.interact(vi, ui.scope_id().with("mute"), Sense::click()), crate::tr!("ui-mute")).on_hover_cursor(egui::CursorIcon::PointingHand);
-    icon_at(ui, vi.center(), vglyph, 18.0, if mresp.hovered() { theme::text() } else { theme::text_dim() });
+    let mresp = named(ui.interact(vi, ui.scope_id().with("mute"), Sense::click()), widgets::mute_label(vol)).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let highlight = theme::anim_bool(ui.ctx(), mresp.id.with("highlight"), mresp.hovered() || mresp.has_focus(), 0.12);
+    widgets::focus_ring(ui, &mresp, vi, 16.0);
+    icon_at(ui, vi.center(), vglyph, 18.0, theme::lerp_color(theme::text_dim(), theme::text(), highlight));
     if compact_vol {
         let pop_id = ui.scope_id().with("vol-pop");
         let pop = Rect::from_center_size(pos2(vi.center().x, full.top() - 30.0), vec2(140.0, 40.0));

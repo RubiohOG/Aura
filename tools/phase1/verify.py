@@ -95,9 +95,34 @@ RULES = {
     "restore": {"fast": dict(playing=True), "slow": dict(playing=True, art=True)},
     "sample": {"sample": dict(home=True, more_home=False), "lyrics": dict(lyrics=True)},
     "local": {"offline": dict(home=True), "played": dict(playing=True, index=0, queue_len=5)},
+    "artists": {
+        "overview": dict(home=True, playing=True, panel="closed", width=1190, adaptive=True, immersive=True),
+        "lyrics": dict(home=True, panel="lyrics", width=1530),
+        "bottom": dict(home=True, panel="lyrics", width=1240),
+        "opened": dict(route="artist", playing=True, index=0),
+    },
+    "following": {name: dict(playing=True, home=True, panel="closed", width=1450)
+                  for name in ("artists", "rail", "open", "resized")},
+    "grid": {
+        "queue": dict(home=True, panel="queue", width=1240),
+        "closed": dict(playing=True, panel="closed", queue_len=5, index=0),
+        "wide": dict(width=1450, panel="closed", home=True),
+        "desktop": dict(width=1920, panel="closed", home=True),
+        "lyrics": dict(width=1920, panel="lyrics", lyrics=True),
+        "stacked": dict(width=1240, panel="lyrics", scroll=0),
+        "artists": dict(playing=True, panel="lyrics"),
+        "medium": dict(width=900, panel="lyrics"),
+        "small": dict(width=760, panel="closed"),
+        "overlay": dict(width=760, panel="queue", overlay=True),
+        "restored": dict(width=1240, panel="lyrics", scroll=0, queue_len=5),
+    },
 }
 for name in ("mini", "strip"):
-    RULES[name] = {"idle": dict(mini=True), "back": dict(mini=False, playing=True)}
+    RULES[name] = {
+        "idle": dict(mini=True, playing=True),
+        "trimmed": dict(mini=True, playing=True, index=0, art=True, lyrics=True, occluded=False, right_pt=40),
+        "back": dict(mini=False, playing=True, index=0, art=True, panel="queue", width=1240, height=780, right_pt=40),
+    }
 RULES["routes"] = {name: dict(route=name, playing=True, index=0, failed=False)
                    for name in ("home", "search", "album", "artist", "playlist", "explore",
                                 "new-releases", "mood", "library", "songs", "liked", "albums",
@@ -116,8 +141,91 @@ def bright_pixels(path, width, height, regions):
             for left, top, right, bottom in regions]
 
 
+def check_grid(folder):
+    """Measure straight edges at logical resolution, away from antialiased corners."""
+    problems = []
+    # macOS can clamp the requested size to the available display.
+    state = json.loads((folder / "state.json").read_text())
+    # Each tuple records the sidebar width and the open drawer.
+    if folder.name == "following":
+        cases = [(shot, side, False) for shot, side in
+                 (("artists", 236), ("rail", 100), ("open", 236), ("resized", 270))]
+    else:
+        cases = [("wide", 236, False), ("stacked", 236, True),
+                 ("artists", 236, True), ("medium", 100, True),
+                 ("small", 100, False), ("overlay", 100, True),
+                 ("desktop", 236, False), ("lyrics", 236, True)]
+    for shot, side, drawer in cases:
+        width = round(state[shot]["width"])
+        height = round(state[shot]["height"])
+        pixels = subprocess.check_output(["ffmpeg", "-v", "error", "-i", str(folder / (shot + ".png")),
+                                          "-vf", f"scale={width}:{height}", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
+
+        def color(x, y):
+            i = (width * y + x) * 3
+            return pixels[i:i + 3]
+
+        def check(x, y, inside, threshold=4):
+            delta = max(abs(a - b) for a, b in zip(color(x, y), color(6, 6)))
+            if (delta > threshold) != inside:
+                problems.append(f"{shot}: unexpected edge at ({x}, {y})")
+
+        margin = 16
+        left = side + 2 * margin
+        right = width - margin - (340 if drawer else 0)
+        bar = height - 88 - margin
+        for x in [64] + ([width - 58] if drawer else []):
+            for y in (margin, bar - margin):
+                check(x, y - 1, y != margin)
+                check(x, y, y == margin)
+            # Ignore the soft shadow, but require the bright player rim.
+            for y in (bar, height - margin):
+                check(x, y - 1, y != bar, 20)
+                check(x, y, y == bar, 20)
+        for x in (margin, width - margin):
+            check(x - 1, height - 60, x != margin, 14)
+            check(x, height - 60, x == margin, 14)
+        check(margin - 1, 100, False)
+        check(margin, 100, True)
+        check(margin + side - 3, 100, True)
+        check(margin + side + 3, 100, False)
+        # Sample the field before the overlay covers the end of the search row.
+        search_x = left + 210
+        check(search_x, margin - 1, False)
+        check(search_x, margin, True)
+        check(search_x, margin + 39, True)
+        check(search_x, margin + 40, False)
+
+        def spans(y, edges):
+            for start, end in edges:
+                for x, inside in ((start - 4, False), (start + 3, True), (end - 4, True), (end + 3, False)):
+                    check(round(x), y, inside)
+
+        half = (right - left - 20) / 2
+        columns = [(left, left + half), (right - half, right)]
+        if shot in ("wide", "desktop", "lyrics", "stacked"):
+            start = left if shot == "stacked" else right - half
+            tile = (right - start - 24) / 3
+            covers = [(start + i * (tile + 12), start + i * (tile + 12) + tile) for i in range(3)]
+            spans(200, [(left, right)] if shot == "stacked" else [columns[0], *covers])
+            if shot == "stacked":
+                spans(565, covers)
+            if shot == "wide":
+                spans(85, [(right - 139, right)])
+                spans(715, columns)
+        if shot == "artists":
+            for i in range(5):
+                spans(bar - margin - 33 - 66 * i, columns)
+            for x in (left + 110, right - 110):
+                check(x, bar - margin - 1, True)
+                check(x, bar - margin, False)
+    return problems
+
+
 def visual_checks(folder):
     problems = []
+    if folder.name in ("grid", "following"):
+        problems.extend(check_grid(folder))
     if folder.name == "strip":
         # The playback disc disappears and text replaces it on the left.
         regions = [(245, 60, 358, 98), (108, 60, 198, 98)]
@@ -155,6 +263,10 @@ def audit(folder):
                 failures.append(f"{shot}.{k} expected {v}, found {row.get(k)}")
     if failures:
         return failures
+    if mode in ("mini", "strip") and not state["idle"]["progress"] < state["trimmed"]["progress"] < state["back"]["progress"]:
+        failures.append("Playback stopped during the mini player round trip")
+    if mode == "grid" and state["artists"]["scroll"] <= state["stacked"]["scroll"]:
+        failures.append("Could not reach the bottom of Discover with a docked panel")
     if mode == "continuity":
         if state["seek"]["progress"] < 45 or state["resume"]["progress"] - state["seek"]["progress"] < 3:
             failures.append("Playback did not resume after seeking in the stream")

@@ -34,6 +34,10 @@ pub struct Api {
     file: PathBuf,
     web: tokio::sync::Mutex<Option<Web>>,
     account: RwLock<Option<Arc<Session>>>,
+    // Serialize the read-modify-save sequence without tying up readers of the account.
+    changes: std::sync::Mutex<()>,
+    #[cfg(target_os = "macos")]
+    pub(crate) keychain: webmusic::keychain::Storage,
     /// See [`Api::epoch`].
     epoch: std::sync::atomic::AtomicU64,
     /// IANA time zone and its current UTC offset in minutes.
@@ -100,12 +104,21 @@ impl std::error::Error for Unavailable {}
 
 impl Api {
     pub fn new(data_dir: &Path) -> Self {
+        #[cfg(target_os = "macos")]
+        let keychain = webmusic::keychain::Storage::new(data_dir);
+        #[cfg(target_os = "macos")]
+        let account = keychain.load(false);
+        #[cfg(not(target_os = "macos"))]
+        let account = Session::load(data_dir);
         let file = data_dir.join("ytmapi.json");
         let web = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<Web>(&b).ok());
         Self {
             file,
             web: tokio::sync::Mutex::new(web),
-            account: RwLock::new(Session::load(data_dir).map(Arc::new)),
+            account: RwLock::new(account.map(Arc::new)),
+            changes: Default::default(),
+            #[cfg(target_os = "macos")]
+            keychain,
             epoch: Default::default(),
             tz: local_tz(),
             checked: Default::default(),
@@ -143,40 +156,94 @@ impl Api {
         self.epoch.load(Relaxed)
     }
 
-    /// Sign in: save the session and use it. Under the session's lock, like every
-    /// save, so an older copy can't be saved over it. False when it couldn't be saved.
-    pub fn sign_in(&self, s: Session) -> bool {
+    fn save_session(&self, session: &Session) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            // A blocked write is coalesced with later rotations. Only the newest
+            // copy in memory is retried when the Keychain is available again.
+            self.keychain.pending().is_none() && self.keychain.save(session, false)
+        }
+        #[cfg(not(target_os = "macos"))]
+        self.file.parent().is_some_and(|dir| session.save(dir))
+    }
+
+    fn replace_account(&self, session: Option<Session>) {
         let mut slot = self.account.write().unwrap();
-        let saved = self.file.parent().is_some_and(|dir| s.save(dir));
-        *slot = Some(Arc::new(s));
+        *slot = session.map(Arc::new);
         self.reset_session_state();
         self.epoch.fetch_add(1, Relaxed);
-        saved
     }
 
-    /// Sign out: forget the session, saved copy included, under its lock.
-    pub fn sign_out(&self) {
-        self.forget(self.account.write().unwrap());
-    }
-
-    /// Sign out only while `login` is still the signed-in account, checked under the
-    /// session's lock: a check that found it signed out mustn't sign out a new sign-in.
-    pub fn sign_out_of(&self, login: &Session) -> bool {
-        let slot = self.account.write().unwrap();
-        let same = slot.as_ref().is_some_and(|a| a.same_login(login));
-        if same {
-            self.forget(slot);
+    /// Reject a late response from a sign-in window for a superseded account.
+    pub fn sign_in(&self, session: Session, expected: u64) -> bool {
+        let _change = self.changes.lock().unwrap();
+        if self.epoch() != expected {
+            return false;
         }
-        same
+        #[cfg(target_os = "macos")]
+        self.keychain.sign_in(&session);
+        #[cfg(not(target_os = "macos"))]
+        self.save_session(&session);
+        self.replace_account(Some(session));
+        true
     }
 
-    fn forget(&self, mut slot: std::sync::RwLockWriteGuard<'_, Option<Arc<Session>>>) {
+    pub fn sign_out_at(&self, expected: u64) -> bool {
+        let _change = self.changes.lock().unwrap();
+        if self.epoch() != expected {
+            return false;
+        }
+        self.forget();
+        true
+    }
+
+    #[cfg(test)]
+    pub fn sign_out(&self) {
+        self.sign_out_at(self.epoch());
+    }
+
+    pub fn sign_out_of(&self, login: &Session) -> bool {
+        let _change = self.changes.lock().unwrap();
+        if self.account().is_none_or(|a| !a.same_login(login)) {
+            return false;
+        }
+        self.forget();
+        true
+    }
+
+    fn forget(&self) {
+        #[cfg(target_os = "macos")]
+        self.keychain.begin_logout();
+        self.replace_account(None);
+        #[cfg(not(target_os = "macos"))]
         if let Some(dir) = self.file.parent() {
             Session::remove(dir);
         }
-        *slot = None;
-        self.reset_session_state();
-        self.epoch.fetch_add(1, Relaxed);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn retry_keychain(&self, interactive: bool, expected: u64) -> bool {
+        use webmusic::keychain::Pending;
+        let _change = self.changes.lock().unwrap();
+        if expected != self.epoch() || !self.keychain.can_retry(interactive) {
+            return false;
+        }
+        match self.keychain.pending() {
+            Some(Pending::Read) => {
+                if self.account().is_none() && let Some(session) = self.keychain.load(interactive) {
+                    self.replace_account(Some(session));
+                    return true;
+                }
+            }
+            Some(Pending::Write) => {
+                if let Some(current) = self.account() {
+                    self.keychain.save(&current, interactive);
+                }
+            }
+            Some(Pending::Delete | Pending::UnsavedLogout) if self.account().is_none() => self.keychain.delete(interactive),
+            _ => {}
+        }
+        false
     }
 
     /// Clear transient auth/throttle flags that belonged to the previous session.
@@ -208,6 +275,7 @@ impl Api {
         self.rotated_at.store(now, Relaxed);
         let set = account.rotate(&crate::proxy::http()).await?;
         self.keep(&account, set.iter().map(String::as_str));
+        log::info!("Google session refresh completed");
         Ok(())
     }
 
@@ -227,15 +295,14 @@ impl Api {
         let Some(account) = self.account().filter(|a| a.visitor_data.is_none() || a.user.is_none()) else { return };
         match self.session_from_cookie(&account.cookie).await {
             Ok(fresh) => {
-                let mut slot = self.account.write().unwrap();
-                if let Some(cur) = slot.as_ref().filter(|s| s.same_login(&account)) {
-                    let mut next = (**cur).clone();
+                let _change = self.changes.lock().unwrap();
+                if let Some(cur) = self.account().filter(|s| s.same_login(&account)) {
+                    let mut next = (*cur).clone();
                     next.visitor_data = next.visitor_data.take().or(fresh.visitor_data);
                     next.user = next.user.take().or(fresh.user);
-                    if let Some(dir) = self.file.parent() {
-                        next.save(dir);
-                    }
-                    *slot = Some(Arc::new(next));
+                    let next = Arc::new(next);
+                    *self.account.write().unwrap() = Some(next.clone());
+                    self.save_session(&next);
                 }
             }
             Err(e) => log::info!("couldn't read the account's visitor ID: {e:#}"),
@@ -277,14 +344,12 @@ impl Api {
 
     /// Keep the cookies Google replaced while answering a request made as `used`.
     pub fn keep<'a>(&self, used: &Session, set_cookies: impl IntoIterator<Item = &'a str>) {
-        let mut slot = self.account.write().unwrap();
-        // Onto the current session: another request may have updated it meanwhile.
-        let Some(new) = slot.as_ref().filter(|s| s.same_login(used)).and_then(|s| s.updated(set_cookies)) else { return };
-        // Saved before the lock goes, so saves land in the order the session changed.
-        if let Some(dir) = self.file.parent() {
-            new.save(dir);
-        }
-        *slot = Some(Arc::new(new));
+        let _change = self.changes.lock().unwrap();
+        let Some(new) = self.account().filter(|s| s.same_login(used)).and_then(|s| s.updated(set_cookies)) else { return };
+        let new = Arc::new(new);
+        *self.account.write().unwrap() = Some(new.clone());
+        log::debug!("Google session credentials changed");
+        self.save_session(&new);
     }
 
     /// The cached client version and visitor ID, read from music.youtube.com when
@@ -426,11 +491,11 @@ impl Api {
     /// and save that. Only if requests still go as at `epoch`, when the channel was picked:
     /// another sign-in since has other channels. The new epoch.
     pub fn switch_channel(&self, page_id: Option<String>, epoch: u64) -> anyhow::Result<u64> {
-        let mut slot = self.account.write().unwrap();
+        let _change = self.changes.lock().unwrap();
         anyhow::ensure!(self.epoch() == epoch, crate::tr!("backend-channel-account-changed"));
-        let next = slot.as_ref().ok_or_else(|| anyhow::anyhow!("sign in first"))?.on_channel(page_id);
-        // Not switched unless it's kept: the next launch would be on the old channel.
-        anyhow::ensure!(self.file.parent().is_some_and(|dir| next.save(dir)), crate::tr!("backend-channel-not-saved"));
+        let next = self.account().ok_or_else(|| anyhow::anyhow!("sign in first"))?.on_channel(page_id);
+        anyhow::ensure!(self.save_session(&next), crate::tr!("backend-channel-not-saved"));
+        let mut slot = self.account.write().unwrap();
         *slot = Some(Arc::new(next));
         Ok(self.epoch.fetch_add(1, Relaxed) + 1)
     }
@@ -915,7 +980,7 @@ mod tests {
 
         api.signed_out.store(true, Relaxed);
         api.rotated_at.store(999_999, Relaxed);
-        api.sign_in(Session::new("SAPISID=abc".into(), 0, None));
+        api.sign_in(Session::new("SAPISID=abc".into(), 0, None), api.epoch());
         assert!(!api.take_signed_out());
         assert_eq!(api.rotated_at.load(Relaxed), 0);
         api.sign_out();

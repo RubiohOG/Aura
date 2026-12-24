@@ -204,7 +204,7 @@ pub struct Jam {
 
 impl Jam {
     /// Channel-backed connection for checking the UI's outbound commands without a relay.
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub(crate) fn test_connection() -> (Jam, impl FnMut() -> Vec<serde_json::Value>) {
         let (out, mut commands) = mpsc::unbounded_channel();
         let (_, events) = unbounded();

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use egui::{Align2, RichText, Sense, Ui, pos2, vec2};
 
-use super::pages::{divider, page_title, section_label, setting_row, setting_row_wide, settings_card, toggle};
+use super::pages::{onda, divider, page_title, section_label, setting_row, setting_row_wide, settings_card, toggle};
 use super::queue::{Entry, Queue};
 use super::widgets::{icon_at, pill};
 use super::{Action, App, Page};
@@ -1013,6 +1013,21 @@ fn play_cmd(jam: &Session, current: Option<&str>, t: Track, card: bool) -> Cmd {
 // ------------------------------------------------------------------------ page
 
 pub fn page(app: &mut App, ui: &mut Ui) {
+    if app.panels.enabled {
+        ui.add_space(8.0);
+        if app.jam.active() {
+            shared_room(app, ui);
+        } else {
+            onda::title(ui, tr!("nav-listen-together"));
+            ui.add_space(16.0);
+            if let Some(track) = app.current() {
+                track_banner(app, ui, track);
+                ui.add_space(16.0);
+            }
+            lobby(app, ui);
+        }
+        return;
+    }
     let avail = ui.available_width();
     let w = avail.min(720.0);
     ui.horizontal(|ui| {
@@ -1136,6 +1151,11 @@ fn room(app: &mut App, ui: &mut Ui) {
         ui.add_space(16.0);
     });
 
+    room_controls(app, ui, host);
+    listeners(app, ui);
+}
+
+fn room_controls(app: &mut App, ui: &mut Ui, host: bool) {
     section_label(ui, crate::tr!("settings-playback"), None);
     settings_card(ui, |ui| {
         if host {
@@ -1157,7 +1177,21 @@ fn room(app: &mut App, ui: &mut Ui) {
             }
             divider(ui);
             if app.jam.queue {
-                guest_waiting_row(app, ui);
+                if app.panels.enabled && ui.available_width() < 510.0 {
+                    ui.add_space(10.0);
+                    dim(ui, tr!("jam-guest-waiting"));
+                    ui.horizontal_wrapped(|ui| {
+                        for cap in [GuestCap::songs(5), GuestCap::songs(10), GuestCap::songs(20), GuestCap::UNLIMITED] {
+                            let label = cap.limit().map_or_else(|| tr!("jam-guest-waiting-unlimited").to_owned(), |n| n.to_string());
+                            if super::widgets::chip(ui, &label, app.jam.guest_waiting == cap).clicked() {
+                                app.jam.guest_waiting = cap;
+                            }
+                        }
+                    });
+                    ui.add_space(10.0);
+                } else {
+                    guest_waiting_row(app, ui);
+                }
                 divider(ui);
             }
             setting_row(ui, crate::tr!("jam-allow-control"), Some(crate::tr!("jam-allow-control-desc")), |ui| {
@@ -1174,6 +1208,7 @@ fn room(app: &mut App, ui: &mut Ui) {
             };
             setting_row(ui, crate::tr!("jam-follow-host"), Some(desc), |_| {});
         }
+        if app.panels.enabled { return; }
         divider(ui);
         let (title, desc, label) = if host {
             (crate::tr!("jam-end"), crate::tr!("jam-end-desc"), crate::tr!("jam-end-button"))
@@ -1187,6 +1222,9 @@ fn room(app: &mut App, ui: &mut Ui) {
         });
     });
 
+}
+
+fn listeners(app: &App, ui: &mut Ui) {
     let n = app.jam.members.len();
     section_label(ui, crate::tr!("jam-people"), Some(&crate::tr!("jam-listening-count", count = n)));
     settings_card(ui, |ui| {
@@ -1195,14 +1233,125 @@ fn room(app: &mut App, ui: &mut Ui) {
             let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
             let is_host = m.id == app.jam.host;
             icon_at(ui, pos2(rect.left() + 12.0, rect.center().y), if is_host { icon::CROWN } else { icon::HEADPHONES }, 17.0, if is_host { app.accent } else { theme::text_dim() });
-            let you = if m.id == app.jam.you { " (you)" } else { "" };
-            ui.painter().text(pos2(rect.left() + 34.0, rect.center().y), Align2::LEFT_CENTER, format!("{}{you}", m.name), theme::semibold(14.5), theme::text());
+            let name = if m.id == app.jam.you { tr!("jam-member-you", name = m.name.as_str()) } else { m.name.clone() };
+            let room = rect.width() - if is_host { 112.0 } else { 42.0 };
+            super::widgets::text_at(ui, pos2(rect.left()+34.0,rect.center().y-9.0), &name, theme::semibold(14.5), theme::text(), room);
             if is_host {
                 ui.painter().text(pos2(rect.right() - 4.0, rect.center().y), Align2::RIGHT_CENTER, crate::tr!("jam-host"), theme::regular(12.5), theme::text_dim());
             }
         }
         ui.add_space(6.0);
     });
+}
+
+#[cfg(debug_assertions)]
+pub(super) fn sample_session(host: bool) -> Session {
+    let members = ["Rubioh", "Solène", "Kairo", "Mira"].into_iter().enumerate()
+        .map(|(i,name)| Member { id: i.to_string(), name: name.into() }).collect();
+    Session {
+        conn: Some(Jam::test_connection().0), welcomed: true, host: "0".into(),
+        you: if host { "0" } else { "1" }.into(), queue: true, control: host, members, ..Session::default()
+    }
+}
+
+fn track_banner(app: &App, ui: &mut Ui, track: &Track) {
+    use super::widgets;
+    let width = ui.available_width();
+    let side = (width * 0.19).clamp(94.0, 144.0);
+    let (r, _) = ui.allocate_exact_size(vec2(width,side+44.0), Sense::hover());
+    if !ui.is_rect_visible(r) { return; }
+    onda::photo(ui, r, &track.thumbs, app.accent_color(), 0.45);
+    let art = egui::Rect::from_min_size(r.min+vec2(22.0,22.0),egui::Vec2::splat(side));
+    widgets::paint_cover(ui,art,&track.thumbs,15.0,1.0);
+    let x = art.right()+22.0;
+    let width = r.right()-x-18.0;
+    let y = r.center().y;
+    widgets::text_at(ui,pos2(x,y-48.0),&tr!("ui-now-playing").to_uppercase(),theme::bold(12.0),theme::text_dim(),width);
+    let title = widgets::galley(ui, &track.title,theme::bold((width*0.08).clamp(24.0,40.0)),theme::text(),width);
+    widgets::galley_tipped(ui,pos2(x,y-29.0),title,theme::text(),&track.title);
+    let mut by = track.artist_line();
+    if let Some(album) = &track.album { by.push_str(&format!("  ·  {}", album.name)); }
+    widgets::text_at(ui,pos2(x,y+26.0),&by,theme::regular(15.0),theme::text_dim(),width);
+}
+
+fn shared_room(app: &mut App, ui: &mut Ui) {
+    let Some(code) = app.jam.conn.as_ref().map(|j| j.code.clone()) else { return };
+    let host = app.jam.is_host();
+    let mut end = false;
+    ui.horizontal_wrapped(|ui| {
+        onda::title(ui, tr!("nav-listen-together"));
+        if ui.available_size_before_wrap().x < 370.0 { ui.end_row(); }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true), |ui| {
+            let label = if host { tr!("jam-end-button") } else { tr!("jam-leave-button") };
+            end = pill(ui,label,Some(icon::LOG_OUT),false).clicked();
+            if pill(ui,tr!("ui-copy-link"),Some(icon::LINK),false).clicked() {
+                app.share_pending = Some(crate::jam::share_link(&code));
+                app.toast(tr!("status-link-copied"));
+            }
+            if pill(ui,&code,Some(icon::COPY),false).on_hover_text(tr!("jam-copy-code")).clicked() {
+                app.share_pending = Some(code.clone());
+                app.toast(tr!("jam-code-copied"));
+            }
+        });
+    });
+    if end { leave(app); return; }
+    if !app.jam.welcomed || app.jam.reconnecting {
+        ui.horizontal(|ui| {
+            super::widgets::loader(ui);
+            dim(ui, if app.jam.welcomed { tr!("jam-reconnecting") } else { tr!("jam-connecting") });
+        });
+    }
+    if let Some(track) = app.current() {
+        ui.add_space(14.0);
+        track_banner(app, ui, track);
+    }
+    let full = ui.available_width();
+    if full >= 890.0 {
+        let w = (full*0.36).clamp(362.0, 450.0);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = onda::GUTTER;
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.set_width(full-w-onda::GUTTER);
+                room_queue(app,ui);
+            });
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.set_width(w);
+                listeners(app,ui);
+                room_controls(app,ui,host);
+            });
+        });
+    } else {
+        listeners(app,ui);
+        room_queue(app,ui);
+        room_controls(app,ui,host);
+    }
+}
+
+fn room_queue(app: &mut App, ui: &mut Ui) {
+    use super::widgets;
+    ui.add_space(20.0);
+    ui.horizontal(|ui| {
+        onda::heading(ui,tr!("ui-up-next"));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let label = if app.queue_shown() { tr!("ui-close") } else { tr!("nav-show-all") };
+            if pill(ui,label,Some(icon::LIST_MUSIC),false).clicked() { app.toggle_queue(); }
+        });
+    });
+    ui.add_space(8.0);
+    let rows = super::pages::Rows::new(app,ui.input(|i| i.time)).without_replay();
+    let start = app.queue.index.map_or(0, |i| i+1);
+    if upcoming(app).is_empty() { dim(ui,tr!("ui-empty-queue")); }
+    for (index,entry) in app.queue.entries.iter().enumerate().skip(start).take(7) {
+        let t = &entry.track;
+        let added = entry.jam.as_ref().and_then(|j| j.by.as_deref()).map(|name|tr!("player-added-by",name=name));
+        let opt = widgets::RowOpts { current:false, added, ..rows.opts(&app.liked,t,None,true) };
+        let resp = ui.push_id(index, |ui| widgets::track_row(ui,t,&opt,&mut app.actions)).inner;
+        if !app.jam.guest_without_control() && widgets::row_activated(ui,&resp,false) {
+            app.actions.push(Action::QueueJump(index));
+        }
+    }
 }
 
 #[cfg(test)]

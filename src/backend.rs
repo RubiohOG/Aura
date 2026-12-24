@@ -22,6 +22,8 @@ use crate::stream::{self, Shared};
 use crate::innertube::Want;
 use crate::{innertube, jsc, webmusic, ytdlp, ytm, ytmapi};
 
+mod premium;
+
 #[derive(Default)]
 pub struct UnlikeVersions {
     /// The known music videos that Liked Music lists as their audio versions.
@@ -618,7 +620,7 @@ pub enum PlaylistChange {
 
 pub enum Resp {
     Home(ytm::HomePage),
-    HomeMore(ytm::HomePage),
+    HomeMore(String, ytm::HomePage),
     QuickPicksMore { seed: String, tracks: Vec<Track> },
     Explore(Explore),
     Mood(ytm::MoodPage),
@@ -775,7 +777,7 @@ impl Resp {
         matches!(
             self,
             Resp::Home(_)
-                | Resp::HomeMore(_)
+                | Resp::HomeMore(..)
                 | Resp::QuickPicksMore { .. }
                 | Resp::Suggest { .. }
                 | Resp::SearchIn(_)
@@ -1398,9 +1400,7 @@ pub struct Backend {
     /// (repeat one, restart) doesn't download it again.
     current: StreamSlot,
     jsc: Arc<jsc::Solver>,
-    /// Whether the signed-in account has Premium; checked once per sign-in. A failed
-    /// check is retried no sooner than `PREMIUM_RETRY` later.
-    premium: Arc<tokio::sync::Mutex<Result<bool, Option<std::time::Instant>>>>,
+    premium: Arc<premium::Checks>,
     /// High quality: with Premium, every song goes through the signed-in web player
     /// for its 256 kbps stream instead of the anonymous 128 kbps one.
     hq: Arc<std::sync::atomic::AtomicBool>,
@@ -1455,7 +1455,7 @@ impl Backend {
         {
             log::warn!("proxy relay: {e:#}");
         }
-        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), audio_cache: Default::default(), audio_cache_writes: Default::default(), backup_stream: Default::default(), clean: Default::default(), visionos_hls: Default::default(), refusals: Default::default(), lookups: Default::default(), listed: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default() };
+        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Default::default(), hq: Default::default(), audio_cache: Default::default(), audio_cache_writes: Default::default(), backup_stream: Default::default(), clean: Default::default(), visionos_hls: Default::default(), refusals: Default::default(), lookups: Default::default(), listed: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default() };
         backend.keep_signed_in();
         Ok(backend)
     }
@@ -1476,6 +1476,8 @@ impl Backend {
                     }
                 }
                 tokio::time::sleep(EVERY).await;
+                #[cfg(target_os = "macos")]
+                this.retry_keychain(false);
             }
         });
     }
@@ -1529,35 +1531,57 @@ impl Backend {
         let _ = self.tx.send(Resp::LoggedIn(false));
         let _ = self.tx.send(Resp::Error(crate::tr!("backend-session-expired").to_owned()));
         self.wake();
-        self.forget_signed_in().await;
+        self.finish_sign_out();
     }
 
     /// Act as another of the account's channels. Not while likes of a selection or a
     /// transfer are running: they'd go on as the new channel.
-    async fn switch_channel(&self, page_id: Option<String>, epoch: u64) -> anyhow::Result<u64> {
+    fn switch_channel(&self, page_id: Option<String>, epoch: u64) -> anyhow::Result<u64> {
         let _likes = LIKES.try_lock().map_err(|_| anyhow::anyhow!(crate::tr!("backend-channel-wait-likes")))?;
-        // A Premium check running now is for the old channel: let it finish, then forget it.
-        let mut premium = self.premium.lock().await;
         let epoch = self.api.switch_channel(page_id, epoch)?;
-        *premium = Err(None);
-        drop(premium);
         self.account_changed();
         self.warm_signed_in();
         log::info!("switched channel");
         Ok(epoch)
     }
 
-    async fn forget_session(&self) {
-        self.api.sign_out();
-        self.account_changed();
-        self.forget_signed_in().await;
+    fn finish_sign_out(&self) {
+        #[cfg(target_os = "macos")]
+        self.retry_keychain(false);
+        // Detach the old directory before asynchronous cleanup. A delayed cleanup
+        // must never remove the next sign-in window's data.
+        let old = self.data_dir.join(format!("webview-old-{}", uuid::Uuid::new_v4()));
+        if std::fs::rename(self.login_profile(), &old).is_ok() {
+            self.rt.spawn_blocking(move || crate::login::forget(&old));
+        }
     }
 
-    /// After a sign-out: the Premium check, and the sign-in window's copy of the session.
-    async fn forget_signed_in(&self) {
-        *self.premium.lock().await = Err(None);
-        let profile = self.login_profile();
-        let _ = tokio::task::spawn_blocking(move || crate::login::forget(&profile)).await;
+    #[cfg(target_os = "macos")]
+    pub(crate) fn retry_keychain(&self, interactive: bool) {
+        let store = &self.api.keychain;
+        if !store.can_retry(interactive) || store.retrying.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let epoch = self.api.epoch();
+        let this = self.clone();
+        self.rt.spawn(async move {
+            let api = this.api.clone();
+            let recovered = tokio::task::spawn_blocking(move || api.retry_keychain(interactive, epoch)).await;
+            this.api.keychain.retry_finished();
+            if matches!(recovered, Ok(true)) && this.api.epoch() == epoch.wrapping_add(1) && this.is_logged_in() {
+                this.account_changed();
+                this.warm_signed_in();
+                let _ = this.tx.send(Resp::LoggedIn(true));
+            }
+            this.wake();
+        });
+    }
+
+    pub(crate) fn account_unavailable(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        { self.api.keychain.pending() == Some(webmusic::keychain::Pending::Read) }
+        #[cfg(not(target_os = "macos"))]
+        { false }
     }
 
     pub fn api(&self) -> Arc<ytmapi::Api> {
@@ -1798,7 +1822,10 @@ impl Backend {
         let res: anyhow::Result<Option<Resp>> = async {
             Ok(Some(match req {
                 Req::Home(params, videos) => Resp::Home(ytm::home(api, params.as_deref(), me, videos).await?),
-                Req::HomeMore(token, videos) => Resp::HomeMore(ytm::home_more(api, &token, me, videos).await?),
+                Req::HomeMore(token, videos) => {
+                    let page = ytm::home_more(api, &token, me, videos).await?;
+                    Resp::HomeMore(token, page)
+                }
                 Req::MoreQuickPicks(seed) => {
                     let tracks = ytm::radio(api, &seed, None, me, 0).await?;
                     Resp::QuickPicksMore { seed, tracks }
@@ -1854,7 +1881,7 @@ impl Backend {
                     let list = ytm::channels(api).await?;
                     Resp::Channels(Channels { list, current: api.account().and_then(|a| a.channel().map(str::to_owned)), epoch })
                 }
-                Req::SwitchChannel { page_id, epoch } => match self.switch_channel(page_id.clone(), epoch).await {
+                Req::SwitchChannel { page_id, epoch } => match self.switch_channel(page_id.clone(), epoch) {
                     Ok(epoch) => Resp::SwitchedChannel { page_id, epoch, error: None },
                     Err(e) => {
                         log::warn!("switching channel failed: {e:#}");
@@ -2423,14 +2450,17 @@ impl Backend {
                     Resp::Subscribed { channel_id, on, ok: result.is_ok() }
                 }
                 Req::SetCookie(input) => {
-                    self.set_cookie(&input).await?;
-                    *self.premium.lock().await = Err(None);
+                    self.set_cookie(&input, epoch).await?;
                     self.warm_signed_in();
                     log::info!("signed in");
                     Resp::LoggedIn(true)
                 }
                 Req::Logout => {
-                    self.forget_session().await;
+                    if !self.api.sign_out_at(epoch) {
+                        return Ok(None);
+                    }
+                    self.account_changed();
+                    self.finish_sign_out();
                     Resp::LoggedIn(false)
                 }
                 Req::Reachable => Resp::Reachable(ytmapi::reachable(&self.http()).await),
@@ -2451,7 +2481,12 @@ impl Backend {
     async fn explore(&self, preferred_artists: &[String], me: bool) -> anyhow::Result<Resp> {
         let api = &*self.api;
         let (charts, new, moods) = tokio::join!(ytm::charts(api), ytm::new_albums(api, me), ytm::moods(api, me));
-        let charts = charts?;
+        // A missing chart must not take releases and genre browsing down with it.
+        let charts = match charts {
+            Ok(charts) => charts,
+            Err(_) if new.as_ref().is_ok_and(|v| !v.is_empty()) || moods.as_ref().is_ok_and(|v| !v.is_empty()) => ytm::Charts::default(),
+            Err(err) => return Err(err),
+        };
         let new = distinct_releases(new.unwrap_or_default());
         Ok(Resp::Explore(Explore {
             new_albums: popular_new_albums(&new, &charts.artists, preferred_artists),
@@ -2608,18 +2643,7 @@ impl Backend {
         // or channel meanwhile makes what's opened stale.
         let asked = self.asked_as();
         let stale = || self.asked_as() != asked || LATEST.load(Ordering::Relaxed) != ticket;
-        // At launch, high quality with Premium needs the solver, which takes a few seconds:
-        // opened before it's ready, this would be the standard stream, and Play would take it.
-        if restored.is_some()
-            && self.hq.load(Ordering::Relaxed)
-            && !self.jsc.ready()
-            && !self.known_not_premium()
-            && let Some(session) = self.api.account()
-            && self.is_premium(&session).await
-            && let Err(e) = self.jsc.warm(&self.http()).await
-        {
-            log::warn!("solver warm-up failed: {e:#}");
-        }
+        let pending = if asked.settings.high_quality { self.pending_premium(restored.is_some()).await } else { None };
         if stale() {
             return Ok(());
         }
@@ -2676,6 +2700,12 @@ impl Backend {
             }
             shared
         };
+        // A retry can finish while this song is being looked up, or while the
+        // standard stream is warming the saved position. Don't wait for either.
+        if let Some(pending) = pending.filter(|_| premium::standard(&shared)) {
+            let (this, id, old) = (self.clone(), video_id.clone(), Arc::downgrade(&shared));
+            self.rt.spawn(async move { this.upgrade_prefetch(pending, asked, &id, old, restored).await });
+        }
         // Paused partway in: that part too, so Play doesn't wait for it.
         if let Some(at) = restored.filter(|at| !at.is_zero()) {
             tokio::task::spawn_blocking(move || {
@@ -2696,6 +2726,7 @@ impl Backend {
     /// Signed in, out or as another channel: the stream fetched ahead was found as the old
     /// account (Premium's, say), and stops. It's fetched again when due.
     fn account_changed(&self) {
+        self.premium.account_changed(self.api.epoch());
         drop_prefetch(&self.prefetched);
     }
 
@@ -2929,7 +2960,7 @@ impl Backend {
     }
 
     /// Sign in with the youtube.com cookies the Google sign-in window hands over.
-    async fn set_cookie(&self, cookie: &str) -> anyhow::Result<()> {
+    async fn set_cookie(&self, cookie: &str, epoch: u64) -> anyhow::Result<()> {
         let cookie = cookie.trim();
         anyhow::ensure!(!cookie.is_empty(), "no youtube.com cookies found");
         let session = self.api.session_from_cookie(cookie).await.inspect_err(|e| {
@@ -2937,13 +2968,16 @@ impl Backend {
             let names: Vec<&str> = cookie.split(';').filter_map(|kv| kv.trim().split('=').next()).take(40).collect();
             log::warn!("cookie sign-in rejected: {e:#}; cookie names: {names:?}");
         })?;
-        self.api.sign_in(session);
+        anyhow::ensure!(self.api.sign_in(session, epoch), crate::tr!("backend-channel-account-changed"));
         self.account_changed();
         // The sign-in window's copy of the session would go stale as the app takes new
         // cookies, and opening it again would show Google the old ones, which it treats
         // as stolen and signs the session out. Keep only the app's copy.
-        let profile = self.login_profile();
-        let _ = tokio::task::spawn_blocking(move || crate::login::forget(&profile)).await;
+        #[cfg(not(target_os = "macos"))]
+        {
+            let profile = self.login_profile();
+            let _ = tokio::task::spawn_blocking(move || crate::login::forget(&profile)).await;
+        }
         Ok(())
     }
 
@@ -3155,9 +3189,7 @@ impl Backend {
     }
 
     fn stream_usable(&self, s: &Arc<Shared>) -> bool {
-        // (A file of one of the user's sources isn't YouTube's to cut off.) Nor one from a
-        // source the user has since switched off or changed (`sources_changed`).
-        s.error().is_none() && !s.retired() && !(self.visionos_hls.load(Ordering::Relaxed) && s.segments.is_none() && !s.own && !s.is_complete())
+        usable_prefetch(s, self.visionos_hls.load(Ordering::Relaxed))
     }
 
     fn cancel_if_not_current(&self, s: &Arc<Shared>) {
@@ -4276,56 +4308,6 @@ impl Backend {
         })
     }
 
-    /// Get the signed-in playback path ready in the background, so the first Premium-only
-    /// or age-restricted song doesn't wait for the Premium check or the solver setup that
-    /// each new YouTube player version needs (~5 s, every few days).
-    pub fn warm_signed_in(&self) {
-        let this = self.clone();
-        self.rt.spawn(async move {
-            let Some(session) = this.api.account() else { return };
-            if this.is_premium(&session).await
-                && let Err(e) = this.jsc.warm(&this.http()).await
-            {
-                log::warn!("solver warm-up failed: {e:#}");
-            }
-        });
-    }
-
-    /// The Premium check has answered, and the account doesn't have it. Doesn't ask or
-    /// wait: while a check is running, it's not known yet.
-    fn known_not_premium(&self) -> bool {
-        self.premium.try_lock().is_ok_and(|p| matches!(*p, Ok(false)))
-    }
-
-    /// [`Self::known_not_premium`], for the sign-in and channel of `epoch` only. A switch
-    /// changes the epoch before it forgets the old account's answer.
-    fn not_premium_as_of(&self, epoch: u64) -> bool {
-        self.premium.try_lock().is_ok_and(|p| matches!(*p, Ok(false)) && self.api.epoch() == epoch)
-    }
-
-    /// Premium accounts can stream signed-in web player URLs without a PO token.
-    async fn is_premium(&self, session: &webmusic::Session) -> bool {
-        const PREMIUM_RETRY: std::time::Duration = std::time::Duration::from_secs(300);
-        let mut premium = self.premium.lock().await;
-        match *premium {
-            Ok(p) => return p,
-            Err(Some(at)) if at.elapsed() < PREMIUM_RETRY => return false,
-            Err(_) => {}
-        }
-        match session.is_premium(&self.http()).await {
-            Ok(p) => {
-                log::info!("account has Premium: {p}");
-                *premium = Ok(p);
-                p
-            }
-            Err(e) => {
-                log::warn!("Premium check failed: {e:#}");
-                *premium = Err(Some(std::time::Instant::now()));
-                false
-            }
-        }
-    }
-
     async fn visionos_hls(&self, video_id: &str) -> anyhow::Result<innertube::HlsStream> {
         let vd = self.api.visitor_data(false).await?;
         match innertube::hls_audio(&self.http(), video_id, &vd).await {
@@ -5158,6 +5140,13 @@ fn right_length(want: Option<u32>, said: Option<u32>, got: Option<std::time::Dur
 /// turned out to be no use as it played (`StreamReader::give_up`).
 fn replayable(s: &Shared) -> bool {
     s.is_complete() && !s.retired() && s.error().is_none()
+}
+
+/// A refusal of the standard file says nothing about a Premium prefetch or
+/// a file from one of the user's sources.
+fn usable_prefetch(s: &Shared, standard_files_refused: bool) -> bool {
+    let refused = standard_files_refused && s.segments.is_none() && !s.own && !s.is_complete() && !s.info().is_some_and(crate::quality::StreamInfo::is_premium);
+    s.error().is_none() && !s.retired() && !refused
 }
 
 /// The playing song's buffer, for the same song lined up to follow it (repeat one), if

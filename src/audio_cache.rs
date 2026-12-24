@@ -258,7 +258,7 @@ pub fn store(data_dir: &Path, video_id: &str, shared: &Shared, epoch: u64, downl
     let audio = whole(shared)?;
     let _writing = Writing::take(video_id).ok_or(Skip::Busy)?;
     let info = shared.info();
-    let premium = info.is_some_and(|i| matches!(i.origin, Origin::Premium | Origin::Cached { premium: true }));
+    let premium = info.is_some_and(StreamInfo::is_premium);
     let header = Header {
         video_id: video_id.to_owned(),
         codec: codec_name(info.map_or(if shared.opus { Codec::Opus } else { Codec::Aac }, |i| i.codec)).to_owned(),

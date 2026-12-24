@@ -96,8 +96,12 @@ impl App {
         let scope = self.backend.playlist_cache_scope();
         let login = scope.as_ref().map_or("", |(login, _)| login.as_str());
         if self.offline_playlists.login != login {
-            self.offline_playlists = Snapshots { login: login.to_owned(), ..Snapshots::default() };
-            self.offline_playlists.store(self.backend.data_dir());
+            // After a locked start, reload the matching login's snapshots before
+            // deciding whether to discard anything from a previous sign-in.
+            self.offline_playlists = Snapshots::load(self.backend.data_dir(), scope.as_ref());
+            if self.offline_playlists.channels.is_empty() && !self.backend.account_unavailable() {
+                self.offline_playlists.store(self.backend.data_dir());
+            }
         }
         self.offline_playlist_scope = scope;
     }

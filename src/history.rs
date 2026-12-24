@@ -9,6 +9,7 @@
 //!
 //! Whether a play counts is worked out when reading, not stored: see [`counts`].
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -119,10 +120,18 @@ enum Msg {
     Quit,
 }
 
+/// A single snapshot of the active channel. Track order and repeat counts
+/// have separate limits so looping one title never fills Recently Played.
+#[derive(Default)]
+pub struct Recent {
+    pub tracks: Vec<crate::model::Track>,
+    pub plays: HashMap<String, u32>,
+}
+
 /// What the writer reports back, for the UI to show.
 pub enum Note {
     Cleared,
-    Recent(u64, Vec<crate::model::Track>),
+    Recent(u64, Recent),
     Exported(usize),
     Failed(String),
 }
@@ -458,41 +467,61 @@ fn schema(db: &Connection) -> rusqlite::Result<i32> {
 
 /// The writer owns SQLite. Limit the lookback and preserve the order of the
 /// last qualifying play for each song, even when a later play was skipped.
-fn recent(db: &Connection, account: &str) -> rusqlite::Result<Vec<crate::model::Track>> {
+fn recent(db: &Connection, account: &str) -> rusqlite::Result<Recent> {
     use crate::model::{Link, Thumb, Track};
     if account.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Recent::default());
     }
-    let mut tracks = Vec::<Track>::new();
+    let mut result = Recent::default();
+    // Limit plays before joining credits: a duet should neither use two
+    // positions in the window nor need a second artist query.
     let mut songs = db.prepare(
-        "SELECT s.id,s.title,s.album_id,s.album,s.art,p.length_ms,p.heard_ms
-         FROM plays p JOIN songs s ON s.id=p.song_id
-         WHERE p.account=?1 ORDER BY p.started_ms DESC,p.id DESC LIMIT 100",
+        "WITH latest AS (
+             SELECT id, song_id, length_ms, heard_ms, started_ms FROM plays
+             WHERE account=?1 ORDER BY started_ms DESC, id DESC LIMIT 100
+         )
+         SELECT p.id, p.length_ms, p.heard_ms, s.id, s.title, s.album_id, s.album, s.art, a.artist_id, a.name
+         FROM latest p JOIN songs s ON s.id=p.song_id
+         LEFT JOIN song_artists a ON a.song_id=s.id
+         ORDER BY p.started_ms DESC, p.id DESC, a.pos",
     )?;
-    let mut links = db.prepare("SELECT artist_id,name FROM song_artists WHERE song_id=?1 ORDER BY pos")?;
     let mut rows = songs.query([account])?;
+    let mut seen = HashSet::new();
+    let mut credited = HashSet::new();
+    let mut last_play = None;
+    let mut include_track = false;
     while let Some(row) = rows.next()? {
-        let id: String = row.get(0)?;
-        let len = row.get::<_, Option<i64>>(5)?.and_then(|ms| u64::try_from(ms).ok());
-        if !counts(row.get::<_, i64>(6)?.max(0) as u64, len) || tracks.iter().any(|t| t.id == id) {
+        let play = row.get::<_, i64>(0)?;
+        let len = row.get::<_, Option<i64>>(1)?.and_then(|ms| u64::try_from(ms).ok());
+        if !counts(row.get::<_, i64>(2)?.max(0) as u64, len) {
             continue;
         }
-        let artists = links.query_map([&id], |r| Ok(Link { id: r.get(0)?, name: r.get(1)? }))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        let album_id = row.get(2)?;
-        tracks.push(Track {
-            id,
-            title: row.get(1)?,
-            artists,
-            album: row.get::<_, Option<String>>(3)?.map(|name| Link { name, id: album_id }),
-            thumbs: row.get::<_, Option<String>>(4)?.map(|url| Thumb { url, width: 256, height: 256 }).into_iter().collect(),
-            duration: len.map(|ms| (ms / 1000) as u32),
-            ..Track::default()
-        });
-        if tracks.len() == 20 {
-            break;
+        if last_play != Some(play) {
+            last_play = Some(play);
+            credited.clear();
+            let id: String = row.get(3)?;
+            include_track = result.tracks.len() < 20 && seen.insert(id.clone());
+            if include_track {
+                let album_id = row.get(5)?;
+                result.tracks.push(Track {
+                    id,
+                    title: row.get(4)?,
+                    album: row.get::<_, Option<String>>(6)?.map(|name| Link { name, id: album_id }),
+                    thumbs: row.get::<_, Option<String>>(7)?.map(|url| Thumb { url, width: 256, height: 256 }).into_iter().collect(),
+                    duration: len.map(|ms| (ms / 1000) as u32),
+                    ..Track::default()
+                });
+            }
+        }
+        let id = row.get::<_, Option<String>>(8)?;
+        if let Some(key) = &id && !key.is_empty() && credited.insert(key.clone()) {
+            *result.plays.entry(key.clone()).or_default() += 1;
+        }
+        if include_track && let Some(name) = row.get(9)? && let Some(track) = result.tracks.last_mut() {
+            track.artists.push(Link { id, name });
         }
     }
-    Ok(tracks)
+    Ok(result)
 }
 
 fn migrate(db: &Connection) -> anyhow::Result<()> {
@@ -726,15 +755,37 @@ mod tests {
             let play = begin(&mut db, &song(id), Some(account), None, i as u64).unwrap();
             finish(&db, play, duration, End::Changed).unwrap();
         }
-        let tracks = recent(&db, "a-primary").unwrap();
+        let snapshot = recent(&db, "a-primary").unwrap();
+        assert_eq!(snapshot.plays["UC1"], 3);
+        let tracks = snapshot.tracks;
         assert_eq!(tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["new", "old"]);
         assert_eq!(tracks[0].duration, Some(200));
         assert_eq!(tracks[0].first_artist_id(), Some("UC1"));
-        assert_eq!(recent(&db, "b-primary").unwrap()[0].id, "wrong-account");
-        assert!(recent(&db, "").unwrap().is_empty());
+        assert_eq!(recent(&db, "b-primary").unwrap().tracks[0].id, "wrong-account");
+        assert!(recent(&db, "").unwrap().tracks.is_empty());
         clear(&db, &dir).unwrap();
-        assert!(recent(&db, "a-primary").unwrap().is_empty());
+        let empty = recent(&db, "a-primary").unwrap();
+        assert!(empty.tracks.is_empty() && empty.plays.is_empty());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn repeat_counts_cover_the_last_hundred_plays_even_after_twenty_distinct_songs() {
+        let mut db = Connection::open_in_memory().unwrap();
+        migrate(&db).unwrap();
+        for i in 0..105 {
+            let mut item = song(&format!("t{i}"));
+            item.artists.push((Some("UC1".into()), "Duplicate".into()));
+            item.artists.push((Some("UC2".into()), "Guest".into()));
+            let play = begin(&mut db, &item, Some("channel"), None, i).unwrap();
+            finish(&db, play, 150_000, End::Changed).unwrap();
+        }
+        let snapshot = recent(&db, "channel").unwrap();
+        assert_eq!(snapshot.tracks.len(), 20);
+        assert_eq!(snapshot.tracks[0].id, "t104");
+        assert_eq!(snapshot.plays["UC1"], 100);
+        assert_eq!(snapshot.plays["UC2"], 100);
+        assert_eq!(snapshot.tracks[0].artists[2].name, "Guest");
     }
 
     fn temp_dir() -> PathBuf {

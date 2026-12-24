@@ -122,6 +122,15 @@ fn main() -> eframe::Result {
     // Child-process modes for the webview windows (see login.rs / turnstile.rs).
     let mut args = std::env::args_os().skip(1);
     if let (Some(flag), Some(dir)) = (args.next(), args.next()) {
+        #[cfg(target_os = "macos")]
+        if flag == "--aura-keychain-rehearsal" {
+            if let Err(reason) = vault::mac_session::rehearsal(dir.to_str().unwrap_or_default()) {
+                eprintln!("Keychain rehearsal failed: {reason:?}");
+                std::process::exit(1);
+            }
+            println!("Aura Keychain rehearsal passed");
+            return Ok(());
+        }
         if flag == login::FLAG || flag == login::SPOTIFY_FLAG || flag == turnstile::FLAG {
             // The parent hands its proxy setting down through the environment.
             proxy::init(std::path::Path::new(""));
@@ -293,6 +302,8 @@ fn main() -> eframe::Result {
 
             egui_extras::install_image_loaders(&ctx);
             ctx.add_bytes_loader(Arc::new(images::HttpImages::new(backend.clone())));
+            #[cfg(target_os = "macos")]
+            ctx.add_image_loader(Arc::new(images::jpeg::Covers::default()));
 
             // Which GL driver this is, for reports of drawing problems (Windows on ARM runs
             // GL through Mesa's D3D12 layer), and for the title bar's driver workaround, which

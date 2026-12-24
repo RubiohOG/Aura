@@ -339,6 +339,35 @@ fn paint_fullbleed(ui: &Ui, area: Rect, song: &crate::model::Track, tint: Color3
     ui.painter().add(mesh);
 }
 
+fn idle_frame_id() -> egui::Id {
+    egui::Id::unique("np-idle-frame")
+}
+
+/// Only slow down after the last visible frame finished hiding the transport.
+/// A pointer event wakes egui independently of the playback timer.
+pub(super) fn idle_gap(app: &App, ctx: &egui::Context) -> Option<Duration> {
+    if !cfg!(target_os = "macos") || !app.np_open || !app.fullscreen || !app.quiet_motion || !app.immersive()
+        || app.buffering || app.art_blend < 1.0 || app.seek_drag.is_some() || app.shown_video().is_some()
+        || app.visualizer || app.cover_clip.as_ref().is_some_and(|c| c.player.is_some())
+        || (!app.flat_bg && (app.anim_bg || app.reactive_bg))
+        || ctx.input(|i| i.pointer.any_down() || !i.events.is_empty() || i.smooth_scroll_delta != Vec2::ZERO)
+    {
+        return None;
+    }
+    let frame = ctx.cumulative_frame_nr();
+    let last = ctx.data(|d| d.get_temp::<u64>(idle_frame_id()))?;
+    if last + 1 < frame {
+        return None;
+    }
+    match app.np_tab {
+        NpTab::Comments | NpTab::Related => None,
+        NpTab::Lyrics if app.lyrics_full_rate || app.lyric_choice().is_some_and(|l| l.sync == Sync::Word) => None,
+        // The small playing-row bars still move when visible, as in the library.
+        NpTab::UpNext if widgets::equalizer_shown(ctx) => Some(Duration::from_millis(100)),
+        _ => Some(Duration::from_millis(500)),
+    }
+}
+
 fn body(app: &mut App, ui: &mut Ui, now: f64, immersive: bool) {
     let Some(track) = app.current().cloned() else { return };
     let look = app.look();
@@ -353,25 +382,34 @@ fn body(app: &mut App, ui: &mut Ui, now: f64, immersive: bool) {
     // In some themes full screen's header leaves until the pointer moves. It comes back at once, and for the keyboard too.
     let hide = immersive || (look.now_playing.header_autohide && app.fullscreen);
     let moved_id = egui::Id::unique("np-pointer-moved");
-    if hide {
+    let quiet = if hide {
         let moving = ui.input(|i| i.pointer.delta() != Vec2::ZERO || !i.events.is_empty() || i.pointer.any_down());
         let busy = immersive && (app.seek_drag.is_some() || egui::Popup::is_any_open(ui.ctx()) || ui.memory(|m| m.focused().is_some()));
-        if moving || busy || ui.ctx().data(|d| d.get_temp::<f64>(moved_id)).is_none() {
-            ui.ctx().data_mut(|d| d.insert_temp(moved_id, now));
-        }
+        let since = ui.ctx().data_mut(|d| {
+            let at = d.get_temp_mut_or_insert_with(moved_id, || now);
+            if moving || busy { *at = now; }
+            *at
+        });
+        super::pointer_hide::controls_hidden(ui.ctx(), since, now, busy)
     } else {
         ui.ctx().data_mut(|d| d.remove::<f64>(moved_id));
-    }
-    let quiet = hide && now - ui.ctx().data(|d| d.get_temp::<f64>(moved_id)).unwrap_or(now) > 2.5;
+        false
+    };
     let shown_header = theme::anim_bool(ui.ctx(), "np-header-shown", !quiet, 0.3);
     let header = header.translate(vec2(0.0, -(header.height() + 20.0) * (1.0 - shown_header)));
-    if hide && !quiet {
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
-    }
     if app.fullscreen && !immersive && look.now_playing.fullscreen_progress_px > 0.0 {
         fullscreen_progress(app, ui, ui.ctx().content_rect(), look.now_playing.fullscreen_progress_px);
     }
     np_content(app, ui, content, &track, video.as_ref(), video_lyrics, no_lyrics, now);
+    if cfg!(target_os = "macos") && app.quiet_motion && immersive && quiet && shown_header <= 0.001
+        && !super::titlebar::notch_shown(ui.ctx())
+    {
+        // Neither the header nor the floating bar is on screen. Skip laying out
+        // their buttons and menus until the very first input brings them back.
+        let frame = ui.ctx().cumulative_frame_nr();
+        ui.ctx().data_mut(|d| d.insert_temp(idle_frame_id(), frame));
+        return;
+    }
     // A song gets the switch too once its music video is found (or is playing). Songs, not
     // music videos, with videos off: no switch on a song, and no music video looked up for
     // it, unless this play already chose a side. A music video keeps its own: it's the only
@@ -1207,16 +1245,10 @@ fn cover_player(app: &mut App, ui: &mut Ui, track: &crate::model::Track, art: Re
         // In full screen too, where the pointer otherwise goes once it's still.
         super::pointer_hide::keep(&ctx);
     }
-    let quiet = !busy && now - since > super::pointer_hide::STILL_SECS;
+    let quiet = over && super::pointer_hide::controls_hidden(&ctx, since, now, busy);
     // Eased in and out, the dimming and the controls together.
     let shown = theme::anim_bool_soft(&ctx, "np-cover-player", (over || dragging) && !quiet, 0.4);
-    if over && !quiet {
-        // To see the pointer has been still long enough. Busy (paused, say), it never counts
-        // as still: nothing to wait for, and a paused song would wake the window 4 times a second.
-        if !busy {
-            ctx.request_repaint_after(std::time::Duration::from_millis(250));
-        }
-    } else if over {
+    if quiet {
         ctx.set_cursor_icon(egui::CursorIcon::None);
     }
 
@@ -1316,7 +1348,7 @@ fn cover_player(app: &mut App, ui: &mut Ui, track: &crate::model::Track, art: Re
         app.audio.set_volume(((track_r.bottom() - p.y) / track_r.height()).clamp(0.0, 1.0));
     }
     let vglyph = if vol == 0.0 { icon::VOLUME_X } else if vol < 0.5 { icon::VOLUME_1 } else { icon::VOLUME_2 };
-    let mute = cover_glyph(ui, mute_at, vglyph, 17.0 * s, "mute", if vol > 0.0 { crate::tr!("ui-mute") } else { crate::tr!("ui-unmute") }, true);
+    let mute = cover_glyph(ui, mute_at, vglyph, 17.0 * s, "mute", widgets::mute_label(vol), true);
     if mute.clicked() {
         super::mini::toggle_mute(app, ui);
     }
@@ -1889,13 +1921,8 @@ fn video_fullscreen(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model
         }
     };
     let busy = on_controls || app.seek_drag.is_some() || egui::Popup::is_any_open(&ctx) || !app.playing();
-    let quiet = !busy && now - since > super::pointer_hide::STILL_SECS;
+    let quiet = super::pointer_hide::controls_hidden(&ctx, since, now, busy);
     let shown = theme::anim_bool(&ctx, "video-full-controls", !quiet, 0.25);
-    if !quiet && !busy {
-        // To see the pointer has been still long enough. Busy (paused, say), it never counts
-        // as still, so there's nothing to wait for.
-        ctx.request_repaint_after(std::time::Duration::from_millis(250));
-    }
     // Full screen hides the pointer once it's still, but not on the controls kept up for it.
     if on_controls {
         super::pointer_hide::keep(&ctx);
@@ -1938,7 +1965,7 @@ fn video_fullscreen(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model
     }
     let vol = app.audio.volume();
     let vglyph = if vol == 0.0 { icon::VOLUME_X } else if vol < 0.5 { icon::VOLUME_1 } else { icon::VOLUME_2 };
-    if icon_button(&mut left, vglyph, 19.0, if vol > 0.0 { crate::tr!("ui-mute") } else { crate::tr!("ui-unmute") }, false).clicked() {
+    if icon_button(&mut left, vglyph, 19.0, widgets::mute_label(vol), false).clicked() {
         super::mini::toggle_mute(app, &left);
     }
     let (slider, _) = left.allocate_exact_size(vec2(90.0, 20.0), Sense::hover());
@@ -2417,7 +2444,8 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
     let playing = app.playing();
     // Audible position: the device plays what the player hands it a buffer later.
     let pos = app.audio.status.position_smooth().as_secs_f64() - app.audio.status.lyric_latency().as_secs_f64();
-    let pos = app.lyric_clock.tick(pos, playing, now, app.audio.status.speed() as f64);
+    let speed = app.audio.status.speed() as f64;
+    let pos = app.lyric_clock.tick(pos, playing, now, speed);
     let t = pos - app.lyric_prefs.offset(id, lyrics.provider, lyrics.sync == Sync::Word);
     let translate = app.show_trans && !app.lyric_prefs.skips_translation(lyrics.language.as_deref());
     let (roman, trans) = decorations(app.show_roman, translate, &app.lyric_prefs.target, app.lyrics_extras.as_ref(), id, lyrics);
@@ -2443,7 +2471,14 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
     let frame = karaoke::Frame { lyrics, key, roman, trans, roman_only: app.roman_only, t, playing, now, rect, style, accent, centered, own, fullscreen, glass_chip, quick_scroll, soft: false, copy_menu: true };
     // The view lives in `app`; the frame borrows `app` for decorations, so swap it out.
     let mut view = std::mem::take(&mut app.lyric_view);
-    let out = if karaoke::dev_off("view") { karaoke::Out { seek: None, animating: true, user_scrolling: false, active_h: 0.0, copied: None } } else { view.show(ui, frame) };
+    let reduced = app.quiet_motion && fullscreen && app.immersive() && app.shown_video().is_none()
+        && app.seek_drag.is_none() && playing;
+    let time_lines = cfg!(target_os = "macos") && reduced && !app.lyrics_full_rate && lyrics.sync == Sync::Line;
+    let out = if karaoke::dev_off("view") {
+        karaoke::Out { seek: None, animating: true, user_scrolling: false, active_h: 0.0, copied: None }
+    } else {
+        view.show_paced(ui, frame, time_lines.then_some(speed))
+    };
     app.lyric_view = view;
     copied_toast(app, out.copied);
     if let Some(s) = out.seek {
@@ -2457,8 +2492,6 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
             app.full_rate_frame = true;
             ui.ctx().request_repaint();
         } else {
-            let reduced = app.quiet_motion && fullscreen && app.immersive() && app.shown_video().is_none()
-                && app.seek_drag.is_none() && playing;
             let gap = lyrics_interval(lyrics.sync, reduced, out.user_scrolling);
             super::pace::repaint_after(ui.ctx(), gap);
         }

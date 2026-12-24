@@ -15,7 +15,8 @@ let palettes = [
     [0x0D0C0D, 0x555253, 0xACADAC, 0xFFFFFF],
 ]
 
-let size = 512
+let large = CommandLine.arguments.dropFirst(2).first == "--large"
+let size = large ? 1024 : 512
 func sample(_ palette: [Int], _ t: Double, _ channel: Int) -> Double {
     let v = min(3, max(0, t * 3))
     let i = min(2, Int(v))
@@ -25,7 +26,7 @@ func sample(_ palette: [Int], _ t: Double, _ channel: Int) -> Double {
     return a + (v - Double(i)) * (b - a)
 }
 
-for (k, name) in CommandLine.arguments.dropFirst(2).enumerated() {
+for (k, name) in CommandLine.arguments.dropFirst(large ? 3 : 2).enumerated() {
     let palette = palettes[k % palettes.count]
     let phase = Double(k) * 1.4
     let image = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: size, pixelsHigh: size,

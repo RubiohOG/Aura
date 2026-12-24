@@ -6,6 +6,9 @@ use std::time::Duration;
 
 use super::App;
 
+#[cfg(debug_assertions)]
+pub(super) mod fixture;
+
 impl App {
     /// Dev hook: `YTM_SKIP=<secs>` skips to the next song once a song has played that
     /// long, and logs how many it has skipped: memory over many song changes (#107).
@@ -194,10 +197,18 @@ pub(super) fn dev_script(app: &mut App, ctx: &egui::Context, raw: &mut egui::Raw
         Swipe(egui::TouchPhase, f32),
         Close,
         Visit(&'static str),
-        Shot(&'static str),
+        Shot(&'static str, bool),
+        SimulateFull(bool),
+        Mini(bool),
         Quit,
     }
     let Some(script) = dev_var("YTM_SCRIPT") else { return };
+    // Long, muted tests should neither force a frame every 30 ms nor open a macOS Space.
+    let soak = dev_var("YTM_PROBE_RUBIOH") == Some("soak")
+        && dev_var("YTM_BACKGROUND").is_some()
+        && dev_var("YTM_DATA_DIR").is_some()
+        && dev_var("YTM_MUTE").is_some()
+        && !app.logged_in;
     static START: OnceLock<Instant> = OnceLock::new();
     static STEPS: OnceLock<Vec<(f64, Step)>> = OnceLock::new();
     static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -232,7 +243,10 @@ pub(super) fn dev_script(app: &mut App, ctx: &egui::Context, raw: &mut egui::Raw
                 }
                 ("close", _) => steps.push((at, Step::Close)),
                 ("visit", _) => steps.push((at, Step::Visit(value))),
-                ("s", _) => steps.push((at, Step::Shot(value))),
+                ("s", _) => steps.push((at, Step::Shot(value, true))),
+                ("probe", _) if soak => steps.push((at, Step::Shot(value, false))),
+                ("cinema", _) if soak => steps.push((at, Step::SimulateFull(value == "1"))),
+                ("mini", _) if soak => steps.push((at, Step::Mini(value == "1"))),
                 ("q", _) => steps.push((at, Step::Quit)),
                 _ => log::warn!("YTM_SCRIPT: can't read {step}"),
             }
@@ -267,6 +281,11 @@ pub(super) fn dev_script(app: &mut App, ctx: &egui::Context, raw: &mut egui::Raw
             Step::Close => app.quit(ctx),
             Step::Visit(route) => {
                 if dev_var("YTM_BACKGROUND").is_some() && dev_var("YTM_PROBE_RUBIOH").is_some() && !app.logged_in {
+                    #[cfg(debug_assertions)]
+                    if let Some(name) = route.strip_prefix("sample-") {
+                        assert!(fixture::visit(app, name).is_some(), "invalid page fixture: {name}");
+                        continue;
+                    }
                     if let Some(page) = probe_page(app, route) {
                         app.go(page);
                     } else {
@@ -274,11 +293,22 @@ pub(super) fn dev_script(app: &mut App, ctx: &egui::Context, raw: &mut egui::Raw
                     }
                 }
             }
-            Step::Shot(name) => {
+            Step::SimulateFull(on) => {
+                app.fullscreen = soak && *on && app.np_open && app.current().is_some();
+            }
+            Step::Mini(on) => {
+                if soak {
+                    app.mini.request(*on);
+                }
+            }
+            Step::Shot(name, save) => {
                 if dev_var("YTM_BACKGROUND").is_some() && dev_var("YTM_PROBE_RUBIOH").is_some() {
                     // Record the app state at capture without track IDs, song names or search terms.
-                    let state = serde_json::json!({
+                    let mut state = serde_json::json!({
                         "shot": name,
+                        "elapsed_s": now,
+                        "buffering": app.buffering,
+                        "minimized": raw.viewport().minimized,
                         "index": app.queue.index,
                         "route": probe_route(app),
                         "loading": app.loading,
@@ -297,6 +327,8 @@ pub(super) fn dev_script(app: &mut App, ctx: &egui::Context, raw: &mut egui::Raw
                         "lyrics": app.lyrics_on_screen(),
                         "timing": app.lyric_choice().map(|l|format!("{:?}", l.sync)),
                         "mini": app.mini.busy(),
+                        "occluded": raw.viewport().occluded,
+                        "right_pt": raw.viewport().outer_rect.map(|r| r.right() * ctx.zoom_factor()),
                         "expanded": app.np_open,
                         "fullscreen": app.fullscreen,
                         "scroll": app.page_scrolled,
@@ -308,14 +340,18 @@ pub(super) fn dev_script(app: &mut App, ctx: &egui::Context, raw: &mut egui::Raw
                         "custom": app.panels.enabled,
                         "tint": app.cover_tint,
                         "dock": app.panels.dock.key(),
-                        "calm": app.calm_browse(ctx) || app.calm_strip(ctx),
+                        "calm": app.calm_browse(ctx) || app.calm_mini(ctx),
                         "reduce_motion": app.quiet_motion,
                         "more_home": app.home.as_ref().is_some_and(|h|h.loading_more.is_some()),
                         "art": app.art_key.as_deref() == app.current_id() && !app.art_uncovered,
                         "width": ctx.content_rect().width(),
                         "height": ctx.content_rect().height()
                     });
+                    state["account_unavailable"] = app.backend.account_unavailable().into();
                     log::info!("window-probe {state}");
+                }
+                if !save {
+                    continue;
                 }
                 let path = std::path::Path::new(dev_var("YTM_SCRIPT_DIR").unwrap_or(".")).join(shot_file(name));
                 ctx.request_screenshot(move |img| {
@@ -340,7 +376,14 @@ pub(super) fn dev_script(app: &mut App, ctx: &egui::Context, raw: &mut egui::Raw
         let ctx = ctx.clone();
         // Until the script ends: a test of what happens after it shouldn't see these frames.
         std::thread::spawn(move || {
-            while NEXT.load(Ordering::Relaxed) < STEPS.get().map_or(usize::MAX, Vec::len) {
+            while let Some((at, _)) = steps.get(NEXT.load(Ordering::Relaxed)) {
+                if soak {
+                    let wait = at - START.get().unwrap().elapsed().as_secs_f64();
+                    if wait > 0.0 && wait.is_finite() {
+                        std::thread::sleep(Duration::from_secs_f64(wait.min(10.0)));
+                        continue;
+                    }
+                }
                 ctx.request_repaint();
                 std::thread::sleep(Duration::from_millis(30));
             }

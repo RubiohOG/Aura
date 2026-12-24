@@ -7,6 +7,9 @@
 //! otherwise googlevideo cuts the stream off after about 1 MiB.
 //! Mirrors yt-dlp's `web_music` client; update together if YouTube changes it.
 
+#[cfg(target_os = "macos")]
+pub(crate) mod keychain;
+
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -94,6 +97,7 @@ impl std::fmt::Display for Revoked {
 impl std::error::Error for Revoked {}
 
 /// The credential the session is saved under (see [`crate::vault`]).
+#[cfg(any(not(target_os = "macos"), test))]
 const VAULT: &str = "google session";
 /// Where versions up to 0.2.12 kept the session, in plain text; moved into the
 /// credential store on first launch.
@@ -140,6 +144,7 @@ impl Session {
     }
 
     /// `None` when signed out. A session saved by an older version is carried over.
+    #[cfg(any(not(target_os = "macos"), test))]
     pub fn load(data_dir: &Path) -> Option<Self> {
         if let Some(mut s) = crate::vault::get(VAULT, data_dir).and_then(|b| serde_json::from_slice::<Self>(&b).ok()) {
             if s.add_cache_id() {
@@ -170,6 +175,7 @@ impl Session {
     }
 
     /// Save to the credential store; false when it refused.
+    #[cfg(any(not(target_os = "macos"), test))]
     pub fn save(&self, data_dir: &Path) -> bool {
         match crate::vault::set(VAULT, data_dir, &serde_json::to_vec(self).unwrap_or_default()) {
             Ok(()) => true,
@@ -181,12 +187,14 @@ impl Session {
     }
 
     /// Sign out: forget the session, including an older version's copy of it.
+    #[cfg(any(not(target_os = "macos"), test))]
     pub fn remove(data_dir: &Path) {
         crate::vault::delete(VAULT, data_dir);
         Self::forget_plain(data_dir);
     }
 
     /// Remove the plain-text copies older versions kept.
+    #[cfg(any(not(target_os = "macos"), test))]
     fn forget_plain(data_dir: &Path) {
         let _ = std::fs::remove_file(data_dir.join(FILE));
         let legacy = data_dir.join(LEGACY);
@@ -395,9 +403,7 @@ impl Session {
         // English: the logo's tooltip is matched as English text below.
         let body = json!({"context": {"client": {"clientName": "WEB", "clientVersion": WEB, "hl": ENGLISH.hl, "gl": ENGLISH.gl}}, "browseId": "FEwhat_to_watch"});
         let resp = self.post(http, "https://www.youtube.com", "browse", ("1", WEB, UA), body).await?;
-        let logo = &resp["topbar"]["desktopTopbarRenderer"]["logo"]["topbarLogoRenderer"];
-        Ok(logo["iconImage"]["iconType"] == "YOUTUBE_PREMIUM_LOGO"
-            || logo["tooltipText"].to_string().to_lowercase().contains("premium"))
+        premium_logo(&resp["topbar"]["desktopTopbarRenderer"]["logo"]["topbarLogoRenderer"])
     }
 
     /// The web player's answer for `video_id`, if it's playable. `sts`: the player
@@ -481,6 +487,16 @@ pub struct Feed {
     pub duration_ms: u64,
 }
 
+/// A partial page must not turn a failed check into a negative for this entire sign-in.
+fn premium_logo(logo: &Value) -> anyhow::Result<bool> {
+    let icon = logo["iconImage"]["iconType"].as_str().unwrap_or_default();
+    let tooltip = &logo["tooltipText"];
+    let named = tooltip.as_str().or_else(|| tooltip["simpleText"].as_str()).is_some_and(|s| !s.trim().is_empty())
+        || tooltip["runs"].as_array().is_some_and(|runs| runs.iter().any(|r| r["text"].as_str().is_some_and(|s| !s.trim().is_empty())));
+    anyhow::ensure!(!icon.is_empty() || named, "missing account logo");
+    Ok(icon == "YOUTUBE_PREMIUM_LOGO" || tooltip.to_string().to_lowercase().contains("premium"))
+}
+
 /// The web player's request for `video_id`. Without `sts` (the player script's
 /// signature timestamp) it answers "UNPLAYABLE: The page needs to be reloaded", for an
 /// episode of a podcast added by RSS too.
@@ -531,6 +547,15 @@ fn is_opus(format: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn premium_needs_a_logo_before_caching_a_negative() {
+        assert!(premium_logo(&Value::Null).is_err());
+        assert!(premium_logo(&json!({"tooltipText": {}})).is_err());
+        assert!(!premium_logo(&json!({"iconImage": {"iconType": "YOUTUBE_LOGO"}})).unwrap());
+        assert!(premium_logo(&json!({"iconImage": {"iconType": "YOUTUBE_PREMIUM_LOGO"}})).unwrap());
+        assert!(premium_logo(&json!({"tooltipText": {"simpleText": "YouTube Premium"}})).unwrap());
+    }
+
     #[test]
     fn a_conflict_reads_as_already_uploaded() {
         assert!(already_uploaded(&status_error(reqwest::StatusCode::CONFLICT, "")));

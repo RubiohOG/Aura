@@ -8351,12 +8351,13 @@ dependencies = [
 
 [[package]]
 name = "ytm-rs"
-version = "0.5.0"
+version = "0.6.0-beta.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
  "bytes",
  "chacha20poly1305",
+ "core-foundation 0.10.1",
  "cpal",
  "crc32fast",
  "crossbeam-channel",
@@ -8409,6 +8410,8 @@ dependencies = [
  "rusqlite",
  "rusty-opus",
  "rusty_mp3",
+ "security-framework 3.7.0",
+ "security-framework-sys",
  "serde",
  "serde_json",
  "sha1 0.10.7",
@@ -8432,6 +8435,7 @@ dependencies = [
  "winresource",
  "wry",
  "x11rb",
+ "zeroize",
  "zip",
 ]
 

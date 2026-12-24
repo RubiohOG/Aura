@@ -401,6 +401,10 @@ mod tests {
     fn every_languages_files_read_as_written() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
         for lang in std::fs::read_dir(&root).unwrap().flatten() {
+            // Finder can add metadata alongside the language directories.
+            if lang.file_name() == ".DS_Store" {
+                continue;
+            }
             for file in std::fs::read_dir(lang.path()).unwrap().flatten() {
                 let src = std::fs::read_to_string(file.path()).unwrap();
                 if let Err((_, errors)) = fluent_templates::fluent_bundle::FluentResource::try_new(src) {

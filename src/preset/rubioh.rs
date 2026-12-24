@@ -24,6 +24,9 @@ pub fn enabled() -> bool {
     *ACTIVE.get_or_init(|| std::env::var("YTM_RUBIOH").map_or(cfg!(target_os = "macos") && !cfg!(test), |v| v == "1"))
 }
 
+pub const INSET: i8 = 16;
+pub const SEARCH_HEIGHT: f32 = 40.0;
+
 pub(super) fn configure(look: &mut Preset) {
     if enabled() {
         let a = &mut look.app;
@@ -32,7 +35,7 @@ pub(super) fn configure(look: &mut Preset) {
         a.nav_item.slide = 2.0;
         a.nav_item.playlists_label = "Playlists".into();
         a.nav_item.selected = 0.18;
-        a.search_look.height = 40.0;
+        a.search_look.height = SEARCH_HEIGHT;
         a.search_look.max_px = 650.0;
         a.search_look.focus_ring = 1.0;
         a.search_look.drop_radius = Some(16.0);
@@ -43,11 +46,18 @@ pub(super) fn configure(look: &mut Preset) {
         a.row_look.radius = 11.0;
         a.row_look.hover_border = 0.07;
         a.row_look.menu_dots_across = true;
+        a.row_look.current_color = "accent".into();
+        a.row_look.current = 0.145;
+        a.controls.ghost_outline = 0.09;
         a.menu_look.row_radius = Some(9.0);
         a.card_look.image_outline = 0.1;
         a.card_look.title_weight = Weight::Semibold;
         a.chip_look.fill = Some(0.07);
         a.chip_look.border = 0.06;
+        a.chip_radius = Some(17.0);
+        a.chip_look.selected_fill = "accent".into();
+        a.chip_look.selected_alpha = 0.24;
+        a.chip_look.selected_text = "white".into();
     }
     let Some(mode) = std::env::var("YTM_RUBIOH_GLASS").ok().and_then(|v| parse(&v)).or_else(|| enabled().then_some(Mode::Tint)) else {
         return;
@@ -58,7 +68,7 @@ pub(super) fn configure(look: &mut Preset) {
     c.player_bar = PlayerBar::Floating;
     c.bar_height = 88.0;
     c.bar_radius = 26.0;
-    c.bar_margin = [16.0, 16.0];
+    c.bar_margin = [f32::from(INSET); 2];
     c.bar_pad = Some([18.0, 0.0]);
     c.bar_title_px = 16.0;
     c.bar_title_weight = Weight::Semibold;

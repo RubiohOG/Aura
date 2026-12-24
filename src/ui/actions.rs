@@ -200,6 +200,11 @@ impl App {
                 }
             }
             Action::Go(p) => self.go(p),
+            Action::AccountSettings => {
+                self.go(Page::Settings);
+                self.settings_tab = super::pages::SettingsTab::Account;
+                self.settings_page = true;
+            }
             Action::QueueJump(i) => {
                 // Its row may be gone: the queue changed since it was clicked.
                 if i >= self.queue.entries.len() {

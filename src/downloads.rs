@@ -920,7 +920,8 @@ fn add_video(first: &mut Option<String>, videos: &mut Vec<String>, video_id: &st
 
 /// Every downloaded song whose file is still there, newest first: Library › Downloads.
 /// A song version is listed as the song (its file plays for the music video too).
-pub fn all() -> Vec<Track> {
+pub fn all() -> (Vec<Track>, u64) {
+    let mut bytes = 0;
     let (entries, since) = {
         let st = STATE.read().unwrap();
         (st.index.iter().map(|(id, e)| (id.clone(), e.clone())).collect::<Vec<_>>(), st.saved.len())
@@ -938,12 +939,23 @@ pub fn all() -> Vec<Track> {
                 return None;
             };
             let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            bytes += meta.len();
             Some((modified, listed(id, e)))
         })
         .collect();
     set_gone(missing, since);
     found.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
-    found.into_iter().map(|(_, t)| t).collect()
+    (found.into_iter().map(|(_, t)| t).collect(), bytes)
+}
+
+/// Match releases with at least one indexed file. A partial download does not
+/// imply a whole album is playable. No filesystem reads during rendering.
+pub fn album_ids() -> HashSet<String> {
+    let st = STATE.read().unwrap();
+    st.index.iter().filter(|(id, _)| !st.gone.contains(*id)).flat_map(|(_, e)| {
+        let album = |t: &Track| t.album.as_ref().and_then(|a| a.id.clone());
+        [e.list.clone(), e.track.as_ref().and_then(album), e.song.as_ref().and_then(album)].into_iter().flatten()
+    }).collect()
 }
 
 /// How many songs have been saved this session. Read before `all`: `saved_since` from

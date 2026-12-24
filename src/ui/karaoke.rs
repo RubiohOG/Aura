@@ -101,6 +101,7 @@ pub const LINE_OFFSET: f64 = 0.115;
 /// `blyrics-lyric-ending-threshold-s`.
 const ENDING_THRESHOLD: f64 = 0.5;
 const TIME_JUMP: f64 = 0.5;
+const SELECT_AHEAD: f64 = 2.0;
 /// `blyrics-swipe-lead-ratio`, `blyrics-swipe-duration-ratio` and the swipe ramp.
 const SWIPE_LEAD: f64 = 0.1;
 const SWIPE_DURATION: f64 = 1.6;
@@ -1564,6 +1565,11 @@ impl View {
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, f: Frame) -> Out {
+        self.show_paced(ui, f, None)
+    }
+
+    /// With a line clock, let a settled verse sleep until its next visual change.
+    pub fn show_paced(&mut self, ui: &mut egui::Ui, f: Frame, line_speed: Option<f64>) -> Out {
         let rect = f.rect;
         let ctx = ui.ctx().clone();
         self.shown_pass = ctx.cumulative_pass_nr();
@@ -1632,7 +1638,7 @@ impl View {
         self.last_wall = f.now;
 
         // ---- selection and exits (tickView's per-line loop)
-        let early = if f.playing { 2.0 } else { 0.0 };
+        let early = if f.playing { SELECT_AHEAD } else { 0.0 };
         let mut animating = false;
         let mut active_h = 0.0;
         for i in 0..lines_n {
@@ -1852,8 +1858,12 @@ impl View {
         let user = f.now < self.user_until;
 
         // Scroll animations: per line, eased from where it was.
+        let line_speed = line_speed.filter(|s| f.playing && !richsync && *s > 0.0 && s.is_finite());
+        let paced = line_speed.is_some() && !user;
         self.scrolls.retain(|a| f.now - a.start < 2.0);
-        animating |= !self.scrolls.is_empty();
+        // Keep scroll history for off-screen rows. The visible rows often finish
+        // well before that history expires. A tall verse can still turn a page.
+        animating |= if paced { page.is_some() } else { !self.scrolls.is_empty() };
         for s in &mut self.shifts {
             s.retain(|a| f.now - a.start < DECO_ENTRY);
             animating |= !s.is_empty();
@@ -1884,6 +1894,7 @@ impl View {
         let scroll_ease = if f.quick_scroll { SCROLL_EASE } else { cfg.scroll_ease };
         for (i, b) in layout.blocks.iter().enumerate() {
             let mut dy = 0.0;
+            let mut scrolling = false;
             for a in &self.scrolls {
                 let rel = i as isize - a.active as isize;
                 let d = match cfg.scroll_curve {
@@ -1892,6 +1903,7 @@ impl View {
                     None => scroll_duration(rel, a.delta) + cfg.scroll_secs - 0.75,
                 };
                 let p = ((f.now - a.start) / d.max(0.01)).clamp(0.0, 1.0) as f32;
+                scrolling |= p < 1.0;
                 dy += a.delta * (1.0 - scroll_ease.at(p));
             }
             if let Some(shifts) = self.shifts.get(i) {
@@ -1901,6 +1913,10 @@ impl View {
                 }
             }
             let top = origin_y + b.top + dy;
+            if paced && scrolling {
+                let target = origin_y + b.top;
+                animating |= top.min(target) <= rect.bottom() + 40.0 && top.max(target) + b.height >= rect.top() - 40.0;
+            }
             if top > rect.bottom() + 40.0 || top + b.height < rect.top() - 40.0 {
                 continue;
             }
@@ -2298,7 +2314,11 @@ impl View {
                             }
                         }
                     }
-                    animating |= lit.animating(b, t) && (f.playing || lit.exit.is_some());
+                    animating |= if paced {
+                        lit.line_animating(b, &cfg)
+                    } else {
+                        lit.animating(b, t) && (f.playing || lit.exit.is_some())
+                    };
                 }
             }
 
@@ -2330,6 +2350,15 @@ impl View {
         self.word_scratch = word_scratch;
         self.active_scratch = active;
         self.menu_open = menu_open;
+        if !animating && let Some(speed) = line_speed {
+            let gap = if user {
+                // While reading, keep the player's usual cadence until autoscroll resumes.
+                std::time::Duration::from_millis(33)
+            } else {
+                next_line_gap(&layout.blocks[..lines_n], &cfg, t, speed)
+            };
+            super::pace::repaint_after(&ctx, gap);
+        }
         Out { seek, animating, user_scrolling: user, active_h, copied }
     }
 
@@ -2428,6 +2457,25 @@ fn same_lines(l: &Layout, blocks: &[Block]) -> bool {
 /// `findNearestAgent`: an instrumental break takes the side of the singer nearest it.
 fn nearest_agent(l: &Lyrics, i: usize) -> Option<String> {
     l.lines[i + 1..].iter().chain(l.lines[..i].iter().rev()).find(|x| !x.instrumental && x.agent.is_some()).and_then(|x| x.agent.clone())
+}
+
+/// Use the same corrected lyric clock as selection, early scrolling, sharpening,
+/// line entry, credits and exit. Scan only on still frames, including overlaps.
+fn next_line_gap(blocks: &[Block], cfg: &Cfg, t: f64, speed: f64) -> std::time::Duration {
+    // Limit drift between checks even during fast playback.
+    let mut wait = 0.5 / speed.max(1.0);
+    for (i, b) in blocks.iter().enumerate() {
+        let scroll = b.start - cfg.scroll_offset;
+        let end = b.start + b.dur;
+        let next = blocks.get(i + 1).map_or(f64::INFINITY, |b| b.start);
+        for at in [b.start - SELECT_AHEAD, scroll - cfg.early_scroll, scroll, b.start - cfg.pre_sharp,
+                   b.start, end - cfg.scroll_offset, end, next.max(end + 0.05)] {
+            if at > t {
+                wait = wait.min((at - t) / speed);
+            }
+        }
+    }
+    std::time::Duration::from_secs_f64(wait)
 }
 
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
@@ -2643,6 +2691,21 @@ impl LitState {
             return true;
         }
         self.live && b.words.iter().any(|w| t >= w.start - 0.5 && t < w.start + w.dur.max(0.0) * SWIPE_DURATION + GLOW_MIN.max(w.dur * GLOW_RATIO) + 1.0)
+    }
+
+    /// Untimed words only stagger, fade, wobble and glow. Preserve continuous
+    /// updates for timed parts and decorations, even in a line-synced source.
+    fn line_animating(&self, b: &Block, cfg: &Cfg) -> bool {
+        if self.exit.is_some() {
+            return true;
+        }
+        if !self.live || self.t < b.start {
+            return false;
+        }
+        let duration = cfg.line_fade.max(0.18).max(cfg.glow_min).max(cfg.wobble_secs);
+        b.words.iter().any(|w| !w.line_synced || self.t < w.start + duration)
+            || cfg.sung_fade.is_some() || cfg.bounce.is_some()
+            || b.decos.iter().any(|d| matches!(d.body, DecoBody::Timed { .. }))
     }
 }
 
@@ -4502,6 +4565,40 @@ mod tests {
             img.pixels[img.size[1] / 2 * img.size[0] + img.size[0] / 2].a()
         };
         assert_eq!((middle([0.8, 0.0]), middle([0.0, 0.5])), (204, 0));
+    }
+
+    #[test]
+    fn line_clock_wakes_for_scroll_highlight_and_overlapping_exits() {
+        let ctx = shot_ctx();
+        let style = LyricStyle { scroll_offset: 0.5, early_scroll: 0.25, pre_sharp_secs: 0.125, ..Default::default() };
+        let cfg = Cfg::new(&style, Color32::RED, 800.0, 800.0, 800.0, false, Own::default(), true);
+        let blocks = ctx.fonts_mut(|fv| {
+            [0, 3000].map(|start| {
+                let l = Line { start, dur: 3200, text: "One verse".into(), ..Default::default() };
+                build_block(fv, &cfg, &l, 0, 800.0, None, None, None, false)
+            })
+        });
+        let gap = |t, speed| next_line_gap(&blocks, &cfg, t, speed).as_secs_f64();
+        assert_eq!(gap(1.25, 1.0), 0.5);
+        assert_eq!(gap(2.0, 1.0), 0.25);
+        assert_eq!(gap(2.25, 2.0), 0.125);
+        assert_eq!(gap(2.75, 0.5), 0.25);
+        assert_eq!(gap(2.875, 1.0), 0.125);
+        assert_eq!(gap(3.2, 1.0), 0.05);
+    }
+
+    #[test]
+    fn settled_line_rests_after_the_last_staggered_glow() {
+        let ctx = shot_ctx();
+        let style = LyricStyle { line_stagger: 0.25, glow_min_secs: 1.5, ..Default::default() };
+        let cfg = Cfg::new(&style, Color32::RED, 800.0, 800.0, 800.0, false, Own::default(), true);
+        let l = Line { start: 2000, dur: 6000, text: "One two three".into(), ..Default::default() };
+        let b = ctx.fonts_mut(|fv| build_block(fv, &cfg, &l, 0, 800.0, None, None, None, false));
+        let moving = |t| LitState::new(&cfg, LineState::default(), t, t, true, b.start).line_animating(&b, &cfg);
+        assert!(!moving(1.99));
+        assert!(moving(2.0));
+        assert!(moving(3.99));
+        assert!(!moving(4.01));
     }
 
     /// Paused, the view settles and then asks for no frames, however long the gaps

@@ -1,5 +1,27 @@
 /target
 
+# Local Finder metadata, test profiles, and signing material
+.DS_Store
+__pycache__/
+*.pyc
+*.app/
+*.dSYM/
+*.p12
+*.pfx
+*.mobileprovision
+*.provisionprofile
+signing.env
+.env
+.env.local
+google-session.*
+*.secret
+*.secret.tmp
+account.json
+rustypipe_cache.json
+app.ron
+aeri.log
+aeri.prev.log
+
 installer/Output/
 .claude/
 

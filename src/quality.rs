@@ -123,6 +123,11 @@ impl StreamInfo {
         info
     }
 
+    /// The source of this recording, independent of the account and the bitrate.
+    pub fn is_premium(&self) -> bool {
+        matches!(self.origin, Origin::Premium | Origin::Cached { premium: true })
+    }
+
     /// The pill's text. Codec and bitrate, e.g. "Opus · 130 kbps"; for a codec that keeps
     /// every sample, its bit depth and sample rate instead, e.g. "FLAC · 24-bit · 96 kHz".
     /// `None` when nothing of it is known.
@@ -297,6 +302,18 @@ mod tests {
         assert_eq!(kbps(2_925_000, 0, Some(128_000)), Some(128));
         assert_eq!(kbps(0, 0, None), None);
         assert_eq!(kbps(0, 0, Some(0)), None);
+    }
+
+    #[test]
+    fn premium_follows_the_stream_even_when_cached() {
+        let premium = |origin| StreamInfo::new(Codec::Opus, None, Some(256), origin).is_premium();
+        assert!(premium(Origin::Premium));
+        assert!(premium(Origin::Cached { premium: true }));
+        assert!(!premium(Origin::Cached { premium: false }));
+        assert!(!premium(Origin::Stream));
+        assert!(!premium(Origin::Downloaded { ext: "opus".into() }));
+        assert!(!premium(Origin::Podcast));
+        assert!(!premium(Origin::Source { name: "Library".into() }));
     }
 
     #[test]

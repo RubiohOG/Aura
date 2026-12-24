@@ -10,27 +10,38 @@ import subprocess
 import threading
 import time
 from functools import partial
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from http.server import SimpleHTTPRequestHandler
 
 import check
 
-MODES = ("downloads", "quiet", "closed", "lyrics", "discover-tint", "discover-glass",
-         "discover-lyrics", "compact", "compact-lyrics", "full-art", "full-lyrics",
-         "full-queue", "mini", "strip", "covered", "minimized", "hidden", "full-quiet-lyrics", "strip-quiet")
+MINIS = ("mini", "strip", "strip-quiet", "mini-covered", "strip-covered")
+COVERED = ("covered", "mini-covered", "strip-covered")
+MODES = ("downloads", "quiet", "closed", "lyrics", "page-explore", "page-search", "page-settings",
+         "discover-tint", "discover-glass",
+         "discover-lyrics", "discover-wide", "compact", "compact-lyrics", "full-art", "full-lyrics",
+         "full-queue", "covered", "minimized", "hidden", "full-quiet-lyrics", *MINIS)
 
 
-def scenario(out, data, name):
+def scenario(out, data, name, recommended=False):
     material = "tint" if name == "discover-tint" else "adaptive"
-    setup = ("strip" if name == "strip-quiet" else "sample" if name.startswith("discover") else
+    setup = (name.split("-")[0] if name in MINIS else "sample" if name.startswith("discover") else
              "cinema" if name.startswith("full") else name)
     env = check.profile(out, data, setup, "downloads", material)
     script = check.PLAY
     args = []
     prefs = json.loads((out / "app.ron").read_text())
+    if name.startswith("page-"):
+        # Close the automatic drawer before visiting the page, then let its
+        # artwork settle. Only public, signed-out routes are measured.
+        script += f"3.5:k:q;4.5:visit:{name.removeprefix('page-')};"
     if name.startswith("discover"):
-        script += "3.5:c:46,151;"
+        script += "3.5:c:56,162;"
+    if name == "discover-wide":
+        script += "4.5:k:q;5.5:r:1450,900;"
     if name == "closed":
         script += "4:k:q;"
+    if recommended:
+        prefs.update(rubioh_quiet="1", rubioh_immersive="1")
     if "quiet" in name:
         prefs["rubioh_quiet"] = "1"
     if name.startswith("compact"):
@@ -45,7 +56,7 @@ def scenario(out, data, name):
             script += "5.5:k:q;"
     elif name.endswith("lyrics"):
         script += "5:k:l;"
-    if name in ("mini", "strip", "strip-quiet"):
+    if name in MINIS:
         env["YTM_MINI"] = "5"
     if name == "hidden":
         prefs["autostart"] = "minimized"
@@ -56,25 +67,41 @@ def scenario(out, data, name):
         env["YTM_SCRIPT"] = script + "10.5:s:ready"
         if name == "minimized":
             env["YTM_SCRIPT"] += ";11.3:minimize"
+        elif name in MINIS and name in COVERED:
+            env["YTM_SCRIPT"] += ";13.5:s:covered"
     (out / "app.ron").write_text(json.dumps(prefs))
     return args, env
 
 
-def validate(name, log):
+def validate(name, log, recommended=False):
     if "testtrack00: playing" not in log or "gl: " not in log:
         raise RuntimeError(f"No playback or GL renderer for {name}")
     if name == "hidden":
         return
-    probe = next((json.loads(line.split("window-probe ")[1])
-                  for line in log.splitlines() if "window-probe " in line), None)
+    states = (json.loads(line.split("window-probe ", 1)[1]) for line in log.splitlines() if "window-probe " in line)
+    shots = {state["shot"]: state for state in states}
+    probe = shots.get("ready")
     if not probe or not probe["playing"] or probe["progress"] < 1:
         raise RuntimeError(f"Playback stalled for {name}")
-    expected = dict(mini=name in ("mini", "strip", "strip-quiet"), home=name.startswith("discover"),
+    expected = dict(mini=name in MINIS, home=name.startswith("discover"),
                     fullscreen=name.startswith("full"), adaptive=name != "discover-tint")
-    if name not in ("mini", "strip", "strip-quiet"):
+    if name in MINIS:
+        # A completely off-screen pill can keep ticking without painting.
+        pill = name.startswith("mini")
+        expected.update(occluded=False, right_pt=40, width=292 if pill else 400, height=58 if pill else 112,
+                        lyrics=True, timing="Line", art=True)
+        if name in COVERED:
+            covered = shots.get("covered")
+            if not covered or not all(covered[key] for key in ("occluded", "playing", "mini")) or covered["progress"] <= probe["progress"]:
+                raise RuntimeError(f"Expected covered mini player with advancing playback for {name}")
+    else:
         expected["lyrics"] = name.endswith("lyrics")
     if name.startswith("compact"):
         expected["width"] = 760
+    if name.startswith("full"):
+        expected.update(expanded=True, occluded=False, right_pt=40, width=1240, height=780, art=True)
+    if recommended:
+        expected.update(reduce_motion=True, immersive=True, adaptive=True)
     if "quiet" in name:
         expected["reduce_motion"] = True
     if name in ("quiet", "strip-quiet"):
@@ -87,8 +114,12 @@ def validate(name, log):
         expected["queue_tab"] = True
     if name == "closed":
         expected["panel"] = "closed"
+    if name.startswith("page-"):
+        expected.update(route=name.removeprefix("page-"), panel="closed", failed=False, loading=False)
     if name.startswith("discover"):
         expected["more_home"] = False
+    if name == "discover-wide":
+        expected.update(panel="closed", width=1450, height=900)
     for key, value in expected.items():
         if probe[key] != value:
             raise RuntimeError(f"{name} expected {key}={value}, got {probe[key]}")
@@ -109,9 +140,9 @@ def stats(folder):
                 fps=round(statistics.median(fps), 2) if fps else "")
 
 
-def run(binary, root, data, name, sequence, seconds):
+def run(binary, root, data, name, sequence, seconds, recommended=False):
     folder = root / f"{name}-{sequence}"
-    args, env = scenario(folder, data, name)
+    args, env = scenario(folder, data, name, recommended)
     start = time.monotonic()
     with (folder / "app.log").open("w") as log:
         app = subprocess.Popen([str(binary)] + args, env=env, stdout=log, stderr=log)
@@ -122,10 +153,10 @@ def run(binary, root, data, name, sequence, seconds):
                     subprocess.run([str(root/"sample"), str(app.pid), str(length)],
                                    stdout=stream, check=True, timeout=length + 20)
             sample("startup.csv", 12)
-            if name == "covered":
+            if name in COVERED:
                 cover = subprocess.Popen([str(root/"cover"), str(app.pid), str(seconds + 10)], stdout=log)
             time.sleep(max(0, 15 - (time.monotonic() - start)))
-            validate(name, (folder / "engine.log").read_text())
+            validate(name, (folder / "engine.log").read_text(), recommended)
             if cover is not None and cover.poll() is not None:
                 raise RuntimeError(f"Unable to cover only the off-screen test window ({cover.returncode})")
             sample("sample-0.csv", seconds)
@@ -152,7 +183,11 @@ def main():
     parser.add_argument("modes", nargs="+", choices=MODES)
     parser.add_argument("--rounds", default=3, type=int)
     parser.add_argument("--seconds", default=120, type=int)
+    parser.add_argument("--recommended", action="store_true",
+                        help="Enable adaptive glass, immersive player and reduced animations in every profile")
     args = parser.parse_args()
+    if args.recommended and "discover-tint" in args.modes:
+        parser.error("The tint comparison requires adaptive glass to be off")
     if args.rounds < 1 or not 1 <= args.seconds <= 420:
         parser.error("Choose positive rounds and 1 to 420 seconds per sample")
     root, binary = args.output.resolve(), args.binary.resolve(strict=True)
@@ -160,11 +195,11 @@ def main():
     (root/"sha256").write_text(hashlib.sha256(binary.read_bytes()).hexdigest() + "\n")
     subprocess.run(["clang", "-O2", str(Path(check.bench.__file__).with_name("sample.c")),
                     "-o", str(root/"sample")], check=True)
-    if "covered" in args.modes:
+    if any(name in COVERED for name in args.modes):
         subprocess.run(["clang", "-fobjc-arc", "-framework", "Cocoa",
                         str(Path(__file__).with_name("cover.m")), "-o", str(root/"cover")], check=True)
     handler = partial(SimpleHTTPRequestHandler, directory=str(check.bench.ART))
-    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+    with check.CoverServer(("127.0.0.1", 0), handler) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             data = check.fixtures(root, server.server_port)
@@ -173,7 +208,7 @@ def main():
                 for i in range(args.rounds):
                     start = i % len(args.modes)
                     for mode in args.modes[start:] + args.modes[:start]:
-                        row = run(binary, root, data, mode, i+1, args.seconds)
+                        row = run(binary, root, data, mode, i+1, args.seconds, args.recommended)
                         if writer is None:
                             writer = csv.DictWriter(results, fieldnames=row)
                             writer.writeheader()

@@ -10,7 +10,19 @@
 
 use std::path::Path;
 
+#[cfg(target_os = "macos")]
+pub(crate) mod mac_session;
+
 const SERVICE: &str = "ytm-rs";
+
+/// A disposable, muted UI rehearsal must not query any real Keychain item.
+#[cfg(all(target_os = "macos", debug_assertions))]
+pub(crate) fn simulate_locked() -> bool {
+    std::env::var_os("YTM_BACKGROUND").is_some()
+        && std::env::var_os("YTM_MUTE").is_some()
+        && std::env::var_os("YTM_DATA_DIR").is_some()
+        && std::env::var("YTM_SIMULATE_LOCKED").as_deref() == Ok("1")
+}
 
 /// The credential names for `name`, scoped to the data folder when it isn't the
 /// default one (`YTM_DATA_DIR` dev profiles, tests), so those never share or touch
@@ -39,7 +51,7 @@ mod store {
     const WRITE_CHUNK: usize = usize::MAX;
     /// One store operation at a time: writes and deletes from several threads at once
     /// can be lost (stale parts were left behind in testing).
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(super) static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[cfg(test)]
     pub fn tests_entry(key: &str, part: usize) -> keyring::Entry {
@@ -225,6 +237,10 @@ mod either {
     /// The Credential Manager never asks anything, so on Windows they use it.
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pub fn use_store() -> bool {
+        #[cfg(all(target_os = "macos", debug_assertions))]
+        if super::simulate_locked() {
+            return false;
+        }
         !cfg!(test) || cfg!(windows) || std::env::var_os("YTM_TEST_KEYRING").is_some()
     }
 

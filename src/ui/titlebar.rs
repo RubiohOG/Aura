@@ -407,11 +407,15 @@ pub fn left_gap(ctx: &egui::Context, row: Rect, normal: f32) -> f32 {
 }
 
 #[cfg(target_os = "macos")]
-pub fn sidebar_button_rect(ctx: &egui::Context, open_right: f32, back: Rect, collapse: f32) -> Rect {
+pub fn sidebar_button_rect(ctx: &egui::Context, open_right: f32, back: Rect, collapse: f32, panels: bool) -> Rect {
     let size = egui::lerp(SIDEBAR_BUTTON_SIZE..=back.height(), collapse);
     // Stay at the expanded sidebar's trailing edge until Back needs that space.
     let right = (open_right - SIDEBAR_BUTTON_INSET).min(back.left() - 4.0);
-    let y = egui::lerp(ctx.content_rect().top() + HEIGHT / 2.0..=back.center().y, collapse);
+    let y = if panels {
+        ctx.content_rect().top() + f32::from(crate::preset::rubioh::INSET) + crate::preset::rubioh::SEARCH_HEIGHT / 2.0
+    } else {
+        egui::lerp(ctx.content_rect().top() + HEIGHT / 2.0..=back.center().y, collapse)
+    };
     Rect::from_center_size(pos2(right - size / 2.0, y), egui::Vec2::splat(size))
 }
 
@@ -423,7 +427,7 @@ pub fn sidebar_button_rect(ctx: &egui::Context, open_right: f32, back: Rect, col
 /// window out again (resized, full screen left, the frame back after the mini player),
 /// and that can come after the frame drawn for the change. So for a moment after one,
 /// it's looked at again a few times a second, until they stay put.
-pub fn sync(ctx: &egui::Context, full: bool) {
+pub fn sync(ctx: &egui::Context, full: bool, panels: bool) {
     #[cfg(windows)]
     frame::snap_forget();
     #[cfg(target_os = "macos")]
@@ -432,14 +436,20 @@ pub fn sync(ctx: &egui::Context, full: bool) {
         let (now, state) = ctx.input(|i| (i.time, (i.viewport().inner_rect.map(|r| r.size()), i.viewport().fullscreen, i.focused)));
         let (last, until) = ctx.data(|d| d.get_temp::<((Option<egui::Vec2>, Option<bool>, bool), f64)>(id)).map_or((None, 0.0), |(l, u)| (Some(l), u));
         let until = if last != Some(state) { now + 1.0 } else { until };
-        let moved = full && mac::sync(f64::from(HEIGHT) / 2.0, f64::from(LIGHTS_X));
+        let (y, x) = if panels {
+            let inset = f32::from(crate::preset::rubioh::INSET);
+            (inset + crate::preset::rubioh::SEARCH_HEIGHT / 2.0, inset + LIGHTS_X)
+        } else {
+            (HEIGHT / 2.0, LIGHTS_X)
+        };
+        let moved = full && mac::sync(f64::from(y), f64::from(x));
         let until = if moved { until.max(now + 0.5) } else { until };
         ctx.data_mut(|d| d.insert_temp(id, (state, until)));
         if now < until {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
     }
-    let _ = (ctx, full);
+    let _ = (ctx, full, panels);
 }
 
 /// Move the window by `rect` where nothing else on it takes the pointer; double-click
