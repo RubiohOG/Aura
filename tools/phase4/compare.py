@@ -30,11 +30,15 @@ def main():
     parser.add_argument("after", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--seconds", type=int, default=25)
+    parser.add_argument("--track-seconds", type=int, default=480,
+                        help="Test track duration including the 15 s warm-up (default 480)")
     parser.add_argument("--rounds", type=int, default=1)
     parser.add_argument("--modes", choices=MODES, nargs="+", default=MODES)
     args = parser.parse_args()
     if not 10 <= args.seconds <= 420 or args.rounds < 1:
         parser.error("Choose at least one round and 10 to 420 seconds")
+    if not args.seconds + 25 <= args.track_seconds <= 480:
+        parser.error("Use a track at least 25 seconds longer than the sample and at most 480 seconds long")
     if len(set(args.modes)) != len(args.modes):
         parser.error("Use --rounds to repeat measurements")
     builds = [("before", args.before.resolve(strict=True)), ("after", args.after.resolve(strict=True))]
@@ -51,7 +55,7 @@ def main():
     with check.CoverServer(("127.0.0.1", 0), handler) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            fixtures = {label: check.fixtures(root / label, server.server_port) for label, _ in builds}
+            fixtures = {label: check.fixtures(root / label, server.server_port, args.track_seconds) for label, _ in builds}
             with (root / "samples.csv").open("w") as results:
                 writer = None
                 for n in range(args.rounds):
@@ -60,7 +64,7 @@ def main():
                         for label, binary in (builds if (n + i) % 2 == 0 else builds[::-1]):
                             row = measure.run(binary, root / label, fixtures[label], mode, n + 1,
                                               args.seconds, recommended=True, rendered=True)
-                            row = dict(build=label, **row)
+                            row = dict(build=label, track_seconds=args.track_seconds, **row)
                             visibility.add(row["visibility"])
                             if writer is None:
                                 writer = csv.DictWriter(results, fieldnames=row)

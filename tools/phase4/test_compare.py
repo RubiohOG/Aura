@@ -1,9 +1,11 @@
 """Regression checks for the distinction between rendering and desktop visibility."""
 import json
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 
-from compare import measure
+from compare import check, measure
 
 
 def trace(**changes):
@@ -16,6 +18,20 @@ def trace(**changes):
 
 
 class RenderedChecks(unittest.TestCase):
+    @patch("subprocess.run")
+    def test_track_duration_applies_to_audio_records_and_lyrics(self, run):
+        run.side_effect = lambda cmd, **kw: Path(cmd[-1]).touch()
+        with tempfile.TemporaryDirectory() as root:
+            for duration in (179, 180, 480):
+                folder = Path(root) / str(duration)
+                folder.mkdir()
+                records, lyrics = check.fixtures(folder, 8080, duration)
+                self.assertIn(f"duration={duration}", " ".join(run.call_args.args[0]))
+                self.assertTrue(all(r["duration_ms"] == duration * 1000 and r["track"]["duration"] == duration
+                                    for r in records.values()))
+                last = json.loads(lyrics)["sources"][0]["lines"][-1]
+                self.assertEqual(last["start"] + last["dur"], duration * 1000)
+
     def test_strict_verification_still_requires_visibility(self):
         with self.assertRaises(RuntimeError):
             measure.validate("full-art", trace(), recommended=True)

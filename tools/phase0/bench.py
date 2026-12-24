@@ -25,13 +25,13 @@ VERSE = ["Sobre el mar de medianoche", "Cada ola guarda un nombre", "Una luz cru
          "Y la noche se hace azul", "Se dibuja en el agua", "La ciudad vuelve a respirar"]
 
 
-def fixtures(out, port):
+def fixtures(out, port, duration=480):
     # The same AAC and original, line-timed test text for every repeat. No music account needed.
     music = out / "music"
     music.mkdir()
     tone = music / "tone.m4a"
     subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
-                    "sine=frequency=220:sample_rate=44100:duration=480", "-ac", "2",
+                    f"sine=frequency=220:sample_rate=44100:duration={duration}", "-ac", "2",
                     "-c:a", "aac", "-b:a", "128k", str(tone)], check=True)
     index = {}
     for i, title in enumerate(TITLES):
@@ -42,10 +42,10 @@ def fixtures(out, port):
         os.utime(path, (stamp, stamp))
         cover = f"http://127.0.0.1:{port}/{COVERS[i % len(COVERS)]}.jpg"
         track = dict(id=key, title=title, artists=[dict(name="Nilo")], album=dict(name="Horizons"),
-                     duration=480, thumbs=[dict(url=cover, width=256, height=256)])
-        index[key] = dict(path=str(path), duration_ms=480000, track=track)
-    lines = [dict(start=i * 3000, dur=3000, text=VERSE[i % len(VERSE)], parts=[],
-                  instrumental=False, translations=[], timed_roman=[]) for i in range(160)]
+                     duration=duration, thumbs=[dict(url=cover, width=256, height=256)])
+        index[key] = dict(path=str(path), duration_ms=duration * 1000, track=track)
+    lines = [dict(start=t * 1000, dur=min(3, duration - t) * 1000, text=VERSE[t // 3 % len(VERSE)], parts=[],
+                  instrumental=False, translations=[], timed_roman=[]) for t in range(0, duration, 3)]
     lyrics = dict(lines=lines, sync="Line", provider="LocalSynced", language="es", songwriters=[])
     return index, json.dumps(dict(sources=[lyrics], tagged="local-synced"))
 

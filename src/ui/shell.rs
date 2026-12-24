@@ -2281,11 +2281,6 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     let inline = (chrome.bar_experiment.is_some() && total > 0.0 && total < 3599.5 && !app.tempo_on)
         .then(|| super::glass_bar::inline(full)).flatten();
     let track_rect = inline.map_or(track_rect, |(_, seek)| seek);
-    if cfg!(target_os = "macos") && playing && app.quiet_motion && app.panels.enabled && !app.np_open {
-        let pixels = track_rect.width() * ui.ctx().pixels_per_point();
-        let wait = rubioh::bar_gap(pos, total, pixels, status.speed(), app.time_left);
-        super::pace::repaint_after(ui.ctx(), wait);
-    }
     let time_over = above && look.chrome.time_at == crate::preset::TimeAt::AboveProgress;
     let edge_y = if inline.is_some() { full.center().y - progress_px * 0.5 } else if time_over { track_rect.top() + 24.0 } else if above { track_rect.top() + 7.0 } else if at_bottom { track_rect.bottom() - progress_px } else { track_rect.top() };
     // The bar's clip would cut a target centred on a line along its edge: those grow inward.
@@ -2585,6 +2580,13 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     let half = transport_half(tight, fold, spread);
     let mid = inline.map_or_else(|| transport_at(fold).2, |(x, _)| x);
     let show_time = time_fits && !time_under && chrome.time_at != crate::preset::TimeAt::AboveProgress;
+    if cfg!(target_os = "macos") && playing && app.quiet_motion && app.panels.enabled && !app.np_open {
+        // A folded clock can't change any pixels when the second rolls over.
+        let clock = (inline.is_some() || show_time || time_under || time_over).then_some(pos);
+        let pixels = track_rect.width() * ui.ctx().pixels_per_point();
+        let wait = rubioh::bar_gap(clock, total, pixels, status.speed(), app.time_left);
+        super::pace::repaint_after(ui.ctx(), wait);
+    }
     // In a narrow window the thumbs-down folds into the song's menu (Dislike is there too)
     // rather than leave the title a few points: it was cut to "…" at the smallest size. Only
     // with the song on the left, where the room depends on the window's width alone. A disliked

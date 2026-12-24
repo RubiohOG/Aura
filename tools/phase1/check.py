@@ -98,8 +98,8 @@ CASES = {
 }
 
 
-def fixtures(out, port):
-    index, lyrics = bench.fixtures(out, port)
+def fixtures(out, port, duration=480):
+    index, lyrics = bench.fixtures(out, port, duration)
     artists = ["Nilo", "Vela", "Mira", "Marin", "Orla", "Cairo", "Aren", "Lúa", "Siro", "Alma"]
     for i, record in enumerate(index.values()):
         artist = artists[i % len(artists)]

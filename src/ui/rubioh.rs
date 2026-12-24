@@ -295,13 +295,13 @@ pub(super) fn track_header(app: &mut App, ui: &mut Ui) {
 
 /// Static browsing only. Never let a slower repaint skip a physical pixel
 /// or the next elapsed second. Short tracks keep the existing 100 ms cadence.
-pub(super) fn bar_gap(pos: f32, total: f32, pixels: f32, speed: f32, remaining: bool) -> std::time::Duration {
+pub(super) fn bar_gap(pos: Option<f32>, total: f32, pixels: f32, speed: f32, remaining: bool) -> std::time::Duration {
     let pixel = total / (pixels * speed);
-    if !pixel.is_finite() || pixel <= 0.0 || !pos.is_finite() || remaining {
+    if !pixel.is_finite() || pixel <= 0.0 || pos.is_some_and(|p| !p.is_finite() || remaining) {
         return std::time::Duration::from_millis(100);
     }
-    let clock = (1.0 - pos.fract()) / speed;
-    std::time::Duration::from_secs_f32(pixel.clamp(0.1, 0.2).min(clock.max(0.033)))
+    let gap = pixel.clamp(0.1, 0.2);
+    std::time::Duration::from_secs_f32(pos.map_or(gap, |p| gap.min(((1.0 - p.fract()) / speed).max(0.033))))
 }
 
 fn current_line(lines: &[crate::lyrics::Line], time: f64) -> Option<usize> {
@@ -436,13 +436,22 @@ mod tests {
 
     #[test]
     fn static_bar_respects_elapsed_seconds_and_existing_fast_cadence() {
-        let ms = |pos, total, px, speed, left| bar_gap(pos, total, px, speed, left).as_millis();
+        let ms = |pos, total, px, speed, left| bar_gap(Some(pos), total, px, speed, left).as_millis();
         assert_eq!(ms(2.0, 480.0, 400.0, 1.0, false), 200);
         assert_eq!(ms(2.0, 480.0, 1600.0, 2.0, false), 150);
         assert_eq!(ms(2.0, 30.0, 1600.0, 1.0, false), 100);
         assert_eq!(ms(2.875, 480.0, 400.0, 1.0, false), 125);
         assert_eq!(ms(2.0, 0.0, 400.0, 1.0, false), 100);
         assert_eq!(ms(2.0, 480.0, 400.0, 1.0, true), 100);
+    }
+
+    #[test]
+    fn a_folded_clock_only_tracks_the_progress_line() {
+        for remaining in [false, true] {
+            assert_eq!(bar_gap(None, 180.0, 730.0, 1.0, remaining).as_millis(), 200);
+            assert_eq!(bar_gap(None, 180.0, 1200.0, 1.0, remaining).as_millis(), 150);
+            assert_eq!(bar_gap(None, 180.0, 1200.0, 2.0, remaining).as_millis(), 100);
+        }
     }
 
     #[test]
