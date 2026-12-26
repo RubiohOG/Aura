@@ -1,6 +1,6 @@
-# Translating Aeri
+# Localizing Aura
 
-Thanks for helping! The app's own text (its buttons, menus, settings and notices) lives in `locales/`, one folder per language. English, in `locales/en-US/`, is the source.
+This is a maintainer guide. Report translation errors through [Aura Issues](https://github.com/RubiohOG/Aura/issues). The app's own text (its buttons, menus, settings and notices) lives in `locales/`, one folder per language. English, in `locales/en-US/`, is the source.
 
 The desktop interface has catalogs for Settings, navigation, playback, dialogs, comments,
 Listen together, Spotify transfer, and other app messages.

@@ -1,18 +1,7 @@
-# Security Policy
+# Reporting a security issue
 
-## Supported Versions
+Use [Aura’s private security reporting form](https://github.com/RubiohOG/Aura/security/advisories/new) for suspected vulnerabilities in this fork. Include the affected build, macOS version, impact and the shortest steps that demonstrate the problem using test data.
 
-| Version | Supported          |
-| ------- | ------------------ |
-| 0.3.x   | :white_check_mark: |
-| < 0.3   | :x:                |
+Keep sensitive information out of public issues. Never send a password, Google session file, cookie, Keychain item, private signing key or unredacted log. Use a disposable profile for examples.
 
-## Reporting a Vulnerability
-
-Please don't report security vulnerabilities through public GitHub issues, discussions or pull requests.
-
-Instead, report them through GitHub's [private vulnerability reporting](https://github.com/grapedjuice/ytm-rs/security/advisories/new). You can find out more about the process [here](https://docs.github.com/en/code-security/security-advisories/guidance-on-reporting-and-writing-information-about-vulnerabilities/privately-reporting-a-security-vulnerability).
-
-You should get a reply within 7 days. If the vulnerability is accepted, a fix will be released and a security advisory published, crediting you unless you ask not to be. If it's declined, you'll be told why.
-
-Please don't disclose the vulnerability publicly until a fix has been released.
+Aura is currently in beta. The maintainer reviews reports against the latest Aura code for macOS on Apple silicon. See [Privacy](PRIVACY.md) for the data Aura stores and the services it contacts.
