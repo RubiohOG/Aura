@@ -5,6 +5,7 @@
 __pycache__/
 *.pyc
 *.app/
+*.dmg
 *.dSYM/
 *.p12
 *.pfx
