@@ -7,6 +7,17 @@ import subprocess
 
 # Only expect what can be recovered from app state. Image quality is checked separately.
 RULES = {
+    "home-switch": {
+        "initial": dict(route="home", can_back=False, can_forward=False, playing=False, queue_len=0),
+        "overview": dict(route="discover", can_back=True, can_forward=False),
+        "feed": dict(route="home", can_back=False, can_forward=True),
+        "forward": dict(route="discover", can_back=True, can_forward=False),
+        "back": dict(route="home", can_back=False, can_forward=True),
+        "settings": dict(route="settings", can_back=True, can_forward=False),
+        "closed": dict(route="home", can_back=False, can_forward=True),
+        "compact": dict(route="discover", width=760),
+        "sidebar": dict(route="home", width=760, can_back=False, can_forward=True, playing=False, queue_len=0),
+    },
     "fresh": {"default": dict(custom=True, adaptive=False, home=True)},
     "home": {"home": dict(home=True, playing=False), "medium": dict(home=True, width=900),
              "small": dict(home=True, width=760, height=480)},
@@ -20,9 +31,9 @@ RULES = {
         "minute": dict(playing=True, index=1, volume=0.0),
     },
     "stream": {
-        "public": dict(home=True, playing=True),
-        "started": dict(home=True, playing=True, queue_len=5, index=0, volume=0.0),
-        "listening": dict(home=True, playing=True, panel="lyrics", queue_len=5, index=0),
+        "public": dict(route="discover", playing=True),
+        "started": dict(route="discover", playing=True, queue_len=5, index=0, volume=0.0),
+        "listening": dict(route="discover", playing=True, panel="lyrics", queue_len=5, index=0),
         "artist": dict(route="artist", playing=True, index=0),
     },
     "persist": {
@@ -51,7 +62,10 @@ RULES = {
     "controls": {
         "start": dict(index=0, playing=True),
         "paused": dict(index=0, playing=False),
-        "seek": dict(playing=True),
+        "hover": dict(index=0, playing=False, expanded=False),
+        "quarter": dict(index=0, playing=False, expanded=False),
+        "drag": dict(index=0, playing=True, expanded=False),
+        "seek": dict(index=0, playing=True, expanded=False),
         "shuffle": dict(shuffle=True),
         "warm": dict(index=1, art=True),
         "no-art": dict(index=2, art=False),
@@ -67,9 +81,9 @@ RULES = {
         "restored": dict(width=1200, panel="queue"),
     },
     "discover": {
-        "discover": dict(home=True, more_home=False),
-        "with-lyrics": dict(home=True, panel="lyrics"),
-        "small": dict(home=True, width=760, panel="closed"),
+        "discover": dict(route="discover", more_home=False),
+        "with-lyrics": dict(route="discover", panel="lyrics"),
+        "small": dict(route="discover", width=760, panel="closed"),
     },
     "navigation": {
         "typing": dict(panel="queue", expanded=False),
@@ -93,21 +107,21 @@ RULES = {
         "back": dict(panel="lyrics", mini=False, index=1, art=True),
     },
     "restore": {"fast": dict(playing=True), "slow": dict(playing=True, art=True)},
-    "sample": {"sample": dict(home=True, more_home=False), "lyrics": dict(lyrics=True)},
-    "local": {"offline": dict(home=True), "played": dict(playing=True, index=0, queue_len=5)},
+    "sample": {"sample": dict(route="discover", more_home=False), "lyrics": dict(lyrics=True)},
+    "local": {"offline": dict(route="discover"), "played": dict(playing=True, index=0, queue_len=5)},
     "artists": {
-        "overview": dict(home=True, playing=True, panel="closed", width=1190, adaptive=True, immersive=True),
-        "lyrics": dict(home=True, panel="lyrics", width=1530),
-        "bottom": dict(home=True, panel="lyrics", width=1240),
+        "overview": dict(route="discover", playing=True, panel="closed", width=1190, adaptive=True, immersive=True),
+        "lyrics": dict(route="discover", panel="lyrics", width=1530),
+        "bottom": dict(route="discover", panel="lyrics", width=1240),
         "opened": dict(route="artist", playing=True, index=0),
     },
-    "following": {name: dict(playing=True, home=True, panel="closed", width=1450)
+    "following": {name: dict(playing=True, route="discover", panel="closed", width=1450)
                   for name in ("artists", "rail", "open", "resized")},
     "grid": {
-        "queue": dict(home=True, panel="queue", width=1240),
+        "queue": dict(route="discover", panel="queue", width=1240),
         "closed": dict(playing=True, panel="closed", queue_len=5, index=0),
-        "wide": dict(width=1450, panel="closed", home=True),
-        "desktop": dict(width=1920, panel="closed", home=True),
+        "wide": dict(width=1450, panel="closed", route="discover"),
+        "desktop": dict(width=1920, panel="closed", route="discover"),
         "lyrics": dict(width=1920, panel="lyrics", lyrics=True),
         "stacked": dict(width=1240, panel="lyrics", scroll=0),
         "artists": dict(playing=True, panel="lyrics"),
@@ -124,7 +138,7 @@ for name in ("mini", "strip"):
         "back": dict(mini=False, playing=True, index=0, art=True, panel="queue", width=1240, height=780, right_pt=40),
     }
 RULES["routes"] = {name: dict(route=name, playing=True, index=0, failed=False)
-                   for name in ("home", "search", "album", "artist", "playlist", "explore",
+                   for name in ("home", "discover", "search", "album", "artist", "playlist", "explore",
                                 "new-releases", "mood", "library", "songs", "liked", "albums",
                                 "artists", "podcasts", "history", "uploads", "downloads",
                                 "transfer", "jam", "settings")}
@@ -211,7 +225,7 @@ def check_grid(folder):
             if shot == "stacked":
                 spans(565, covers)
             if shot == "wide":
-                spans(85, [(right - 139, right)])
+                spans(85, [(right - 100, right)])
                 spans(715, columns)
         if shot == "artists":
             for i in range(5):
@@ -224,6 +238,18 @@ def check_grid(folder):
 
 def visual_checks(folder):
     problems = []
+    if folder.name == "controls":
+        # The pointer can leave the line during a drag. Its marker and time
+        # stay on the rim, then disappear once the pointer is away on release.
+        for shot, x in (("hover", 850), ("drag", 909), ("seek", 909)):
+            # Only sample the top of the dot so a bright cover cannot pass as a marker.
+            dot, tip = bright_pixels(folder / f"{shot}.png", 1240, 780,
+                                     [(x - 5, 671, x + 5, 676), (x - 44, 640, x + 44, 666)])
+            if shot == "seek":
+                if dot > 4 or tip > 20:
+                    problems.append("Seek preview stayed visible after release")
+            elif dot < 8 or tip < 50:
+                problems.append(f"Missing timeline marker or time during {shot}")
     if folder.name in ("grid", "following"):
         problems.extend(check_grid(folder))
     if folder.name == "strip":
@@ -275,8 +301,14 @@ def audit(folder):
     if mode == "stream" and state["listening"]["progress"] - state["started"]["progress"] < 4:
         failures.append("No steady playback after selecting a recommendation")
     if mode == "controls":
-        if state["seek"]["progress"] < 100:
-            failures.append("Seeking did not change the playback position")
+        if abs(state["quarter"]["progress"] - state["hover"]["progress"]) > 0.1:
+            failures.append("Preview changed the playback position")
+        if abs(state["quarter"]["progress"] - 120) > 1:
+            failures.append("Click above the player missed the quarter mark")
+        if abs(state["drag"]["progress"] - 120) > 3:
+            failures.append("Dragging committed the seek before release")
+        if abs(state["seek"]["progress"] - 360) > 2:
+            failures.append("Dragging outside the player missed the three-quarter mark")
         if state["start"]["repeat"] == state["repeat"]["repeat"]:
             failures.append("Repeat did not advance")
     if mode == "volume" and not 0.25 < state["half"]["volume"] < 0.75:

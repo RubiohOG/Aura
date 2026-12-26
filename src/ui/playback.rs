@@ -1348,8 +1348,7 @@ impl App {
             self.page = super::Page::Library(super::LibTab::Playlists);
         }
         self.search = None;
-        self.home_mood = false;
-        self.request_home(None);
+        self.request_home();
         if self.logged_in {
             self.backend.request(Req::Library);
         }
@@ -1370,8 +1369,7 @@ impl App {
         if !self.backend.account_unavailable() {
             super::HomeCache::store(self.backend.data_dir(), None);
         }
-        self.home_mood = false;
-        self.request_home(None);
+        self.request_home();
     }
 
     /// Settings › Song info: what's on screen is asked for again in the new language.
@@ -1381,8 +1379,7 @@ impl App {
         self.scoped.clear();
         self.mood = None;
         self.lists.outdate();
-        self.home_mood = false;
-        self.request_home(None);
+        self.request_home();
         if self.logged_in {
             self.backend.request(Req::Library);
         }

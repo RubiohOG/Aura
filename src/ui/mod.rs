@@ -9,6 +9,7 @@ mod actions;
 mod arrive;
 mod autoscroll;
 mod bar_swipe;
+mod brand;
 mod collections;
 mod colorpick;
 mod comments;
@@ -31,6 +32,7 @@ mod lyric_prefs;
 mod lyrics_ask;
 mod mini;
 mod move_downloads;
+mod navigation;
 mod notes;
 mod presence;
 mod nowplaying;
@@ -92,6 +94,8 @@ pub use queue::Repeat;
 #[derive(Clone, PartialEq, Hash, Debug)]
 pub enum Page {
     Home,
+    /// Aura's overview of recent songs, new releases and artists.
+    Discover,
     Explore,
     /// Explore's Show all for new releases: every new album and single.
     NewReleases,
@@ -128,6 +132,11 @@ pub enum LibTab {
 }
 
 impl LibTab {
+    /// These Aura destinations replace the Library tabs with a full page.
+    fn dedicated(self) -> bool {
+        matches!(self, Self::Albums | Self::Artists | Self::Songs | Self::Downloads)
+    }
+
     pub(super) const ALL: [Self; 9] = [
         Self::Playlists, Self::Saved, Self::Songs, Self::Albums, Self::Artists,
         Self::Podcasts, Self::History, Self::Uploads, Self::Downloads,
@@ -282,6 +291,8 @@ pub enum Action {
     Description(String, String),
     PreviewAlbumCover(Vec<crate::model::Thumb>),
     Go(Page),
+    SearchIn(String, Scope),
+    SearchCategory(Option<crate::backend::SearchSection>),
     AccountSettings,
     QueueJump(usize),
     QueueRemove(usize),
@@ -359,6 +370,7 @@ pub enum Action {
     SaveToLibrary(Target, bool),
     /// Subscribe to the open artist (true), or unsubscribe.
     Subscribe(bool),
+    SubscribeFromSearch(String, bool),
     HomeChip(Option<String>),
     OpenNowPlaying(bool),
     /// Into the mini player (true) or back to the full window.
@@ -623,8 +635,7 @@ pub struct App {
     page: Page,
     /// Settings › General › Window › Open on: the page the app starts on.
     start_page: Page,
-    back: Vec<Page>,
-    forward: Vec<Page>,
+    navigation: navigation::History,
     page_changed: f64,
     /// Room the page leaves at its top and bottom for glass it scrolls under.
     page_insets: [f32; 2],
@@ -650,12 +661,16 @@ pub struct App {
     /// How long until the check after that, doubling each time up to [`ONLINE_WAIT_MOST`].
     online_wait: f64,
     search_text: String,
+    /// An empty field can be narrowed before the user types a query.
+    search_draft_scope: Option<Scope>,
     /// What was typed, the search terms for it, and the songs, artists and albums it
     /// most likely means.
     suggestions: (String, Vec<crate::ytm::Suggestion>, Vec<Card>),
     /// The suggestion picked with the arrow keys, which Enter searches (or, past the
     /// terms, plays or opens).
     suggest_sel: Option<usize>,
+    /// Escape hides the dropdown until the next edit, including late replies and link previews.
+    suggest_dismissed: bool,
     /// Bumped when a past search is removed or the account changes: suggestions
     /// requested before that are dropped when they arrive, rather than bring it back.
     suggest_round: u64,
@@ -669,14 +684,12 @@ pub struct App {
     /// Home is asked for on the next visit: none has arrived yet, the last request
     /// failed, or something changed it.
     home_stale: bool,
-    /// The Home last asked for is a mood's, not the plain feed (kept for the next launch).
-    home_mood: bool,
     explore: Option<Explore>,
     /// The Moods & genres category last opened.
     mood: Option<crate::ytm::MoodPage>,
     search: Option<SearchResults>,
-    /// The search tab picked (YT Music, Library, Uploads) and the search it was picked on:
-    /// another search starts on YT Music.
+    search_artist: Option<crate::backend::SearchArtist>,
+    /// Only a submitted search changes the scope of the visible results.
     search_scope: (String, Scope),
     /// Library and Uploads results for the search shown, each loaded when its tab is first picked.
     scoped: Vec<SearchResults>,
@@ -1465,8 +1478,7 @@ impl App {
             bg,
             page: Page::Home,
             start_page: start_choice,
-            back: Vec::new(),
-            forward: Vec::new(),
+            navigation: navigation::History::default(),
             page_changed: 0.0,
             page_insets: [0.0, 0.0],
             page_scrolled: 0.0,
@@ -1483,6 +1495,8 @@ impl App {
             search_text: String::new(),
             suggestions: Default::default(),
             suggest_sel: None,
+            suggest_dismissed: false,
+            search_draft_scope: None,
             suggest_round: 0,
             forgets_pending: 0,
             suggest_due: None,
@@ -1492,6 +1506,7 @@ impl App {
             explore: None,
             mood: None,
             search: None,
+            search_artist: None,
             search_scope: Default::default(),
             scoped: Vec::new(),
             search_all: None,
@@ -1835,7 +1850,6 @@ impl App {
             share_pending: None,
             smoke: None,
             zoom: 1.0,
-            home_mood: false,
         };
         app.queue.hide_explicit = hide_explicit;
         app.find.hide_explicit = hide_explicit;
@@ -1995,6 +2009,7 @@ impl App {
             Page::Artist(id) if crate::ytm::list_id(&id) != id => Page::Playlist(id),
             p => p,
         };
+        let reselect_home = page == Page::Home && self.page == page && !self.settings_open && !self.np_open;
         self.np_open = false;
         // Settings opens over the page, which stays where it is.
         if page == Page::Settings {
@@ -2003,14 +2018,21 @@ impl App {
             return;
         }
         self.settings_open = false;
-        if matches!(page, Page::Search(_)) {
-            self.search_all = None;
-        }
-        if page == Page::Home && self.discover.more {
-            self.discover.more = false;
-            self.discover.invalidate();
+        // The Home shortcut in Discover is a return trip, just like Back.
+        if self.page == Page::Discover && page == Page::Home && self.navigation.returns_home() {
+            self.previous_page();
+            return;
         }
         if page == self.page {
+            if reselect_home && self.panels.enabled {
+                // Reselecting Home exposes Discover and the chips. Back still restores a visit.
+                self.autoscroll.cancel();
+                self.navigation.restore_y = Some(0.0);
+            }
+            if self.search_all_shown().is_some() {
+                self.select_search_category(None);
+                return;
+            }
             // Clicking the page you're on refreshes it. Not Home, which only the refresh
             // button reloads, unless a visit would load it.
             if page != Page::Home || self.home_due() {
@@ -2018,9 +2040,8 @@ impl App {
             }
             return;
         }
-        let prev = std::mem::replace(&mut self.page, page);
-        self.back.push(prev);
-        self.forward.clear();
+        self.remember_destination(Some(&page));
+        self.page = page;
         self.page_loaded();
     }
 
@@ -2032,18 +2053,8 @@ impl App {
             self.np_open = false;
         } else if self.settings_open {
             self.settings_open = false;
-        } else if self.search_all_shown().is_some() {
-            self.show_search_all(None);
-        } else if let Some(p) = self.back.pop() {
-            self.forward.push(std::mem::replace(&mut self.page, p));
-            self.page_loaded();
-        }
-    }
-
-    fn nav_forward(&mut self) {
-        if let Some(p) = self.forward.pop() {
-            self.back.push(std::mem::replace(&mut self.page, p));
-            self.page_loaded();
+        } else {
+            self.previous_page();
         }
     }
 
@@ -2067,7 +2078,11 @@ impl App {
             }
         }
         if self.page == Page::Home {
+            // A manual retry supersedes an in-flight request too.
+            self.home_loading = false;
             self.home_stale = true;
+        }
+        if matches!(self.page, Page::Home | Page::Discover) {
             self.discover.reset();
         }
         let changed = self.page_changed;
@@ -2082,12 +2097,17 @@ impl App {
 
     /// The search box holds the query of the search page you're on, and is empty elsewhere.
     fn reset_search(&mut self) {
+        self.search_draft_scope = None;
         self.search_text = match &self.page {
             Page::Search(q) => q.clone(),
             _ => String::new(),
         };
         self.suggestions = Default::default();
         self.suggest_sel = None;
+        self.suggest_due = None;
+        self.suggest_dismissed = false;
+        self.search_refocus = false;
+        self.suggest_round += 1;
     }
 
     /// Start the page transition and (re)load the page's data. A page refreshes on each
@@ -2112,19 +2132,22 @@ impl App {
         }
         let req = match &self.page.clone() {
             Page::Home if self.home_due() => {
-                self.home_loading = true;
-                self.home_mood = false;
-                Some(Req::Home(None, self.home_videos))
+                Some(Req::Home(self.navigation.home_filter().map(str::to_owned), self.home_videos))
             }
             Page::Explore => Some(Req::Explore(self.preferred_artist_ids())),
             // Explore's own list: asked for only when opened without it (a restart, a link).
             Page::NewReleases if self.explore.is_none() => Some(Req::Explore(self.preferred_artist_ids())),
             Page::Mood(p) if self.mood.as_ref().is_none_or(|m| &m.params != p) => Some(Req::Mood(p.clone())),
-            Page::Search(q) if self.search.as_ref().is_none_or(|s| &s.query != q) => Some(self.search_req(q)),
+            Page::Search(q) if self.scope_for(q) == Scope::Everywhere && self.search.as_ref().is_none_or(|s| &s.query != q) => Some(self.search_req(q)),
             Page::Album(id) | Page::Playlist(id) => {
                 self.visit_list(id, matches!(self.page, Page::Album(_)));
                 None
             }
+            // The scripted catalog already holds this synthetic artist. Refreshing
+            // it against the real service would send a made-up channel ID.
+            #[cfg(debug_assertions)]
+            Page::Artist(id) if dev::fixture::enabled() && id.starts_with("UCtest")
+                && self.artist.as_ref().is_some_and(|a| a.id == *id) => None,
             Page::Artist(id) => Some(Req::Artist(id.clone())),
             Page::Library(LibTab::History) if self.logged_in => Some(Req::History),
             Page::Library(LibTab::Uploads) if self.logged_in => Some(Req::Uploads),
@@ -2172,7 +2195,7 @@ impl App {
         // playlist's says so with its own load number (`Resp::CollectionMore`).
         self.page_load = self.next_load();
         match req {
-            Some(Req::Home(params, _)) => self.request_home(params),
+            Some(Req::Home(params, _)) => self.start_home(params),
             Some(Req::Library) => {
                 self.library_requested = std::time::Instant::now();
                 self.backend.request_load(Req::Library, self.page_load);
@@ -2198,7 +2221,12 @@ impl App {
     }
 
     /// Ask for Home (`params`: a mood chip's): Home waits for this one now.
-    pub(super) fn request_home(&mut self, params: Option<String>) {
+    pub(super) fn request_home(&mut self) {
+        self.start_home(self.navigation.home_filter().map(str::to_owned));
+    }
+
+    fn start_home(&mut self, params: Option<String>) {
+        self.home_loading = true;
         self.home_stale = true;
         self.home_load = self.next_load();
         self.backend.request_load(Req::Home(params, self.home_videos), self.home_load);
@@ -2217,19 +2245,6 @@ impl App {
         }
     }
 
-    /// Open a Show all on the search page shown, or close it, as a page of its own arrives.
-    fn show_search_all(&mut self, section: Option<crate::backend::SearchSection>) {
-        self.search_all = match (&self.page, section) {
-            (Page::Search(q), Some(section)) => {
-                // Like going to a page: what was ahead of it isn't any more.
-                self.forward.clear();
-                Some((q.clone(), self.scope_for(q), section))
-            }
-            _ => None,
-        };
-        self.page_changed = -1.0;
-    }
-
     /// The request for a search of everything: the Spotify import's own query goes signed out.
     fn search_req(&self, q: &str) -> Req {
         if self.xfer.signed_out_query.as_deref() == Some(q) { Req::SearchSignedOut(q.to_owned()) } else { Req::Search(q.to_owned()) }
@@ -2238,9 +2253,27 @@ impl App {
     /// The search tab shown for the search `q`: the one picked on it, while signed in.
     fn scope_for(&self, q: &str) -> Scope {
         match &self.search_scope {
-            (on, scope) if on == q && self.logged_in => *scope,
+            (on, scope) if on == q && self.search_sources() => *scope,
             _ => Scope::Everywhere,
         }
+    }
+
+    fn search_sources(&self) -> bool {
+        #[cfg(debug_assertions)]
+        if !self.scoped.is_empty() && !self.logged_in && dev::fixture::enabled() {
+            return true;
+        }
+        self.logged_in
+    }
+
+    fn input_scope(&self) -> Scope {
+        if !self.panels.enabled || !self.search_sources() {
+            return Scope::Everywhere;
+        }
+        self.search_draft_scope.unwrap_or_else(|| match &self.page {
+            Page::Search(q) => self.scope_for(q),
+            _ => Scope::Everywhere,
+        })
     }
 
     /// The album or playlist the page shows (the Library's liked songs are Liked Music).
@@ -3273,9 +3306,9 @@ impl eframe::App for App {
             shell::floating_bar(self, &mut bar, r, now);
             theme::set_mode(&ctx, pages);
         }
-        // Settings, over the pages; the player bar below it stays in reach. Now playing
-        // opening over it closes it.
-        if self.np_open {
+        // Inline Settings is the page beneath Now Playing. Keep its tab, filter and
+        // scroll areas alive until an explicit navigation closes it in go().
+        if self.np_open && !self.panels.enabled {
             self.settings_open = false;
         }
         let under_bar = if self.fullscreen { 0.0 } else { self.bar_height() };

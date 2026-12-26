@@ -30,7 +30,7 @@ class CoverServer(ThreadingHTTPServer):
 def routes():
     steps = PLAY
     now = 3
-    for route in ("home", "album", "search", "artist", "playlist", "explore", "new-releases", "mood",
+    for route in ("home", "discover", "album", "search", "artist", "playlist", "explore", "new-releases", "mood",
                   "library", "songs", "liked", "albums", "artists", "podcasts", "history",
                   "uploads", "downloads", "transfer", "jam", "settings"):
         delay = 4 if now < 35 else 1.5
@@ -46,27 +46,27 @@ CASES = {
     "routes": routes(),
     "fresh": "5:s:default;6:q",
     "continuity": PLAY + (
-        f"3.7:c:56,162;8:s:public;8.5:{FIRST_TRACK};19:s:started;20:k:l;"
-        "22:d:637,719;22.5:m:760,719;22.8:u:760,719;34:s:seek;39:s:resume;"
-        "40:c:481,721;51:s:next;115:s:minute;116:q"),
+        f"3.7:visit:discover;8:s:public;8.5:{FIRST_TRACK};19:s:started;20:k:l;"
+        "22:d:637,678;22.5:m:760,678;22.8:u:760,678;34:s:seek;39:s:resume;"
+        "40:c:670,720;51:s:next;115:s:minute;116:q"),
     "stream": PLAY + (
-        f"3.7:c:56,162;8:s:public;8.5:{FIRST_TRACK};19:s:started;20:k:l;25:s:listening;"
+        f"3.7:visit:discover;8:s:public;8.5:{FIRST_TRACK};19:s:started;20:k:l;25:s:listening;"
         f"25.3:{SCROLL_TARGET};25.5:w:30;26.8:c:340,588;31:s:artist;32:q"),
     "persist": PLAY + "4:k:l;5:s:dock;5.5:r:760,480;6.5:k:q;7.5:s:overlay;8.5:close",
-    "volume": PLAY + "3.5:c:434,719;4:s:pause;4.5:c:948,719;5:s:half;5.5:c:889,719;6:s:muted;7:q",
+    "volume": PLAY + "3.5:c:620,720;4:s:pause;4.5:c:948,719;5:s:half;5.5:c:889,719;6:s:muted;7:q",
     "glass": PLAY + "4:s:start;4.5:m:479,409;5:w:7;6.5:s:scrolled;7:k:l;8.5:s:verse;10:k:q;11.5:s:queue;12:q",
-    "sample": PLAY + "3.7:c:56,162;6:s:sample;6.5:k:l;8:s:lyrics;9:k:q;10:s:queue;11:q",
-    "local": PLAY + f"3.7:c:56,162;6:s:offline;6.5:{FIRST_TRACK};9:s:played;10:q",
+    "sample": PLAY + "3.7:visit:discover;6:s:sample;6.5:k:l;8:s:lyrics;9:k:q;10:s:queue;11:q",
+    "local": PLAY + f"3.7:visit:discover;6:s:offline;6.5:{FIRST_TRACK};9:s:played;10:q",
     "artists": PLAY + (
-        f"3.5:c:56,162;4:k:q;4.7:r:1190,1050;5.5:m:8,580;7:s:overview;"
+        f"3.5:visit:discover;4:k:q;4.7:r:1190,1050;5.5:m:8,580;7:s:overview;"
         "7.4:r:1530,1050;8:k:l;9.5:s:lyrics;10:r:1240,780;"
         f"11:{SCROLL_TARGET};11.3:w:48;12:m:8,580;13:s:bottom;13.5:c:700,626;14.6:s:opened;15.3:q"),
     "following": PLAY + (
-        f"3.5:c:56,162;4.2:k:q;5:r:1450,900;6:{SCROLL_TARGET};6.3:w:48;7:m:8,580;8:s:artists;"
+        f"3.5:visit:discover;4.2:k:q;5:r:1450,900;6:{SCROLL_TARGET};6.3:w:48;7:m:8,580;8:s:artists;"
         "8.5:c:221,36;9.5:s:rail;10:c:150,36;11:s:open;11.5:d:249,360;12:m:283,360;"
         "12.3:u:283,360;13:s:resized;14:q"),
     "grid": PLAY + (
-        f"3.5:c:56,162;4:m:8,580;5.5:s:queue;6:{FIRST_TRACK};7.5:k:q;"
+        f"3.5:visit:discover;4:m:8,580;5.5:s:queue;6:{FIRST_TRACK};7.5:k:q;"
         "9:s:closed;9.5:r:1450,900;11:s:wide;11.5:r:1920,1060;13:s:desktop;"
         "13.5:k:l;15:s:lyrics;15.5:r:1240,780;17:s:stacked;"
         f"17.5:{SCROLL_TARGET};17.7:w:30;18:m:8,580;19.4:s:artists;"
@@ -76,10 +76,13 @@ CASES = {
         "4:k:n;5.5:m:345,310;6.5:s:awake;10:s:idle;10.5:k:q;11.4:s:queue;"
         "15:s:quiet-queue;15.5:k:q;16.3:s:art;21.5:s:quiet-art;22:m:396,215;23:s:wake;24:q"),
     "controls": PLAY + (
-        "3.6:s:start;4:c:433,716;4.7:s:paused;5:c:433,716;5.5:d:638,719;5.8:m:707,719;"
-        "6.2:u:707,719;6.9:s:seek;7.1:c:532,717;7.5:s:repeat;8:c:337,718;8.5:s:shuffle;"
-        "9:c:337,718;9.5:c:481,721;11:s:warm;12:c:481,721;14:s:no-art;14.4:k:l;"
-        "16:s:plain;16.4:c:481,721;19:s:empty;20:q"),
+        # Click above the rim, preview another position while paused at 25%,
+        # then drag from below the rim and release outside it at 75%.
+        "3.6:s:start;4:c:620,720;4.5:s:paused;4.7:c:331,670;5.3:s:quarter;5.5:m:850,670;"
+        "5.9:s:hover;6.1:c:620,720;6.5:d:520,683;6.8:m:909,642;7.2:s:drag;"
+        "7.4:u:909,642;8:s:seek;8.2:c:717,720;8.6:s:repeat;9:c:523,720;9.5:s:shuffle;"
+        "10:c:523,720;10.5:c:670,720;12:s:warm;13:c:670,720;15:s:no-art;15.4:k:l;"
+        "17:s:plain;17.4:c:670,720;20:s:empty;21:q"),
     "navigation": PLAY + (
         "3.5:c:528,36;4:t:qln;4.4:k:q;4.7:k:l;5:k:n;5.4:s:typing;6:k:Escape;"
         "6.4:c:528,36;6.8:t:music;7.2:k:Enter;10:s:results;10.4:m:518,337;10.7:w:6;"
@@ -90,8 +93,13 @@ CASES = {
     "strip": PLAY + "4:s:start;7:s:strip;7.5:m:350,26;8.5:s:controls;9:m:720,550;9.2:s:left;12.1:s:fade;12.4:s:fading;12.8:s:rest;13.2:s:idle;15.9:s:trimmed;17.3:s:returning;18:m:46,20;19.4:s:restoring;21.5:s:back;22.5:q",
     "mini-next": PLAY + "4.0:k:l;4.6:s:first;8:s:mini;11.6:s:skipping;13.7:s:second;15.3:s:returning;16:m:46,20;17.4:s:restoring;19:s:back;19.7:q",
     "layout": PLAY + "4:s:queue;4.5:k:l;6:s:lyrics;6.5:r:900,650;8:s:medium;8.5:r:760,480;10:s:small;10.5:k:l;12:s:float;12.5:k:q;14:s:float-queue;14.5:k:Escape;15.5:r:1240,780;17:s:restored;17.5:k:n;19:s:expanded;19.5:k:n;21:s:back;22:q",
+    "home-switch": (
+        "3:s:initial;3.3:c:1160,84;5:s:overview;5.4:c:1170,84;6.7:s:feed;"
+        "7:c:326,35;8.2:s:forward;8.5:c:287,35;9.8:s:back;"
+        "10:c:92,626;11:c:326,35;12:s:settings;12.3:k:Escape;13.4:s:closed;"
+        "13.7:r:760,480;15:c:688,85;16.5:s:compact;16.9:c:66,156;18.3:s:sidebar;19:q"),
     "home": "5:s:home;6:r:900,650;8:s:medium;9:r:760,480;11:s:small;12:q",
-    "discover": PLAY + "4:c:56,162;7:s:discover;8:k:l;10:s:with-lyrics;11:r:900,650;13:s:medium;14:r:760,480;16:s:small;17:q",
+    "discover": PLAY + "4:visit:discover;7:s:discover;8:k:l;10:s:with-lyrics;11:r:900,650;13:s:medium;14:r:760,480;16:s:small;17:q",
     "mini": PLAY + "4:s:queue;7:s:mini;9:m:120,25;10:s:controls;10.5:m:650,510;10.8:s:left;13.2:s:fade;13.45:s:fading;13.7:s:rest;14:s:idle;15.9:s:trimmed;17.3:s:returning;18:m:46,20;19.4:s:restoring;21.5:s:back;22.5:q",
     "full": PLAY + "4:k:n;7:s:lyrics;8:k:q;10:s:queue;11:k:q;13:s:art;14:q",
     "restore": PLAY + "4:s:first;5:minimize;7:restore;9:s:fast;10:minimize;76:restore;79:s:slow;81:q",
@@ -245,9 +253,11 @@ def main():
     with CoverServer(("127.0.0.1", 0), partial(SimpleHTTPRequestHandler, directory=str(art))) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            data = fixtures(out, server.server_port)
+            data = ({}, "{}") if set(args.mode) <= {"home-switch", "home", "fresh"} else fixtures(out, server.server_port)
             for mode in args.mode:
                 env = profile(out / mode, data, mode, args.page or ("home" if mode == "home" else "downloads"), args.material)
+                if mode == "home-switch":
+                    env.pop("YTM_PAGE", None)
                 if args.reduced:
                     prefs = out / mode / "app.ron"
                     prefs.write_text(json.dumps({**json.loads(prefs.read_text()), "rubioh_quiet": "1"}))

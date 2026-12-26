@@ -38,7 +38,7 @@ SCRIPTS = {
                        "11.8:s:album-active;12.3:visit:sample-playlist;13.6:c:305,351;14.2:c:288,416;14.6:c:286,474;"
                        "15:s:playlist-selected;15.4:m:644,493;15.6:w:36;16.3:m:17,917;16.8:s:playlist-end;17.5:q",
     "actions": START + "4.5:visit:sample-albums;5.5:c:1438,158;6.4:s:list;6.8:c:1105,159;7.4:t:gold;8.2:s:filter;"
-                       "8.5:k:Escape;9:visit:sample-search;10:c:526,153;11:s:results;11.3:c:286,100;12.1:s:back;"
+                       "8.5:k:Escape;9:visit:sample-search;10:c:526,85;11:s:results;11.3:c:290,85;12.1:s:back;"
                        "12.5:visit:sample-playlist;13.7:c:305,351;14.8:s:selection;15:k:Escape;15.8:s:clear;16.3:q",
     "social": START + "4.5:visit:sample-lobby;5.9:s:lobby;6.2:visit:sample-room;7.6:s:room;8:visit:sample-guest;9.5:s:guest;"
                       "10:r:760,480;11.2:s:room-small;11.6:visit:sample-settings;13:s:settings-small;"
@@ -127,6 +127,8 @@ def verify(name, snapshots):
         elif name == "actions":
             route = {"list": "albums", "filter": "albums", "results": "search", "back": "search",
                      "selection": "playlist", "clear": "playlist"}[shot]
+            if route == "search" and s["section"] != ("Albums" if shot == "results" else None):
+                raise RuntimeError(f"Unexpected search category at {shot}: {s['section']}")
         if s["route"] != route:
             raise RuntimeError(f"{shot} opened {s['route']} instead of {route}")
         if name == "preferences" and not s["settings"]:

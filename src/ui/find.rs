@@ -51,8 +51,15 @@ pub struct ListFind {
     held: Option<Page>,
     /// The last answer: looking through thousands of songs every frame shows.
     memo: RefCell<Option<Memo>>,
-    /// The Library grid's last order, the same way: its sort, its cards and their order.
-    card_memo: RefCell<Option<(Sort, ListKey, Vec<usize>)>>,
+    /// Just the most recent Library grid. No cover or catalog data is retained.
+    card_memo: RefCell<Option<CardMemo>>,
+}
+
+struct CardMemo {
+    query: String,
+    sort: Sort,
+    list: ListKey,
+    rows: Vec<usize>,
 }
 
 struct Memo {
@@ -76,10 +83,19 @@ fn list_key(tracks: &[Track]) -> ListKey {
 }
 
 impl ListFind {
+    pub(super) fn filter_for(&self, page: &Page) -> &str {
+        if self.page.as_ref() == Some(page) { &self.query } else { "" }
+    }
+
+    pub(super) fn restore_filter(&mut self, page: &Page, query: String) {
+        self.page = Some(page.clone());
+        self.query = query;
+    }
+
     /// The rows of `tracks` to show on `page`, in the order shown; `None` when it's
     /// neither narrowed nor sorted.
     pub fn rows(&self, page: &Page, tracks: &[Track]) -> Option<Vec<usize>> {
-        let asked = if self.page.as_ref() == Some(page) { self.query.as_str() } else { "" };
+        let asked = self.filter_for(page);
         let sort = self.sort(page);
         if asked.trim().is_empty() && sort == Sort::Default && !(self.hide_explicit && tracks.iter().any(|t| t.explicit)) {
             return None;
@@ -151,27 +167,43 @@ impl ListFind {
         self.held.as_ref() == Some(page)
     }
 
-    /// The Library grid on `page` in its sorted order, as indices into `cards`.
+    /// The Library grid on `page`, filtered and sorted, as indices into `cards`.
     pub fn cards(&self, page: &Page, cards: &[Card]) -> Vec<usize> {
-        let mut rows: Vec<usize> = (0..cards.len()).collect();
+        let query = self.filter_for(page).trim();
         let sort = self.sort(page);
-        if !matches!(sort, Sort::Title | Sort::TitleDesc) {
-            return rows;
+        if query.is_empty() && !matches!(sort, Sort::Title | Sort::TitleDesc) {
+            return (0..cards.len()).collect();
         }
+        // Credits matter for filtering. Hashing them avoids folding every title,
+        // artist and query again for each frame of an unchanged view.
         let mut titles = DefaultHasher::new();
         for c in cards {
             c.title.hash(&mut titles);
+            if !query.is_empty() {
+                c.subtitle.hash(&mut titles);
+            }
         }
         let list = (cards.as_ptr() as usize, cards.len(), titles.finish());
         let mut memo = self.card_memo.borrow_mut();
-        if let Some((_, _, rows)) = memo.as_ref().filter(|(s, l, _)| *s == sort && *l == list) {
-            return rows.clone();
+        if let Some(m) = memo.as_ref().filter(|m| m.sort == sort && m.list == list && m.query == query) {
+            return m.rows.clone();
+        }
+        let mut rows: Vec<usize> = (0..cards.len()).collect();
+        if !query.is_empty() {
+            let folded = fold(query);
+            let words: Vec<_> = folded.split_whitespace().collect();
+            rows.retain(|&i| {
+                let c = &cards[i];
+                let text = fold(&format!("{} {}", c.title, c.subtitle));
+                words.iter().all(|word| text.contains(word))
+            });
         }
         match sort {
             Sort::Title => rows.sort_by_cached_key(|&i| fold(&cards[i].title)),
-            _ => rows.sort_by_cached_key(|&i| std::cmp::Reverse(fold(&cards[i].title))),
+            Sort::TitleDesc => rows.sort_by_cached_key(|&i| std::cmp::Reverse(fold(&cards[i].title))),
+            _ => {}
         }
-        *memo = Some((sort, list, rows.clone()));
+        *memo = Some(CardMemo { query: query.to_owned(), sort, list, rows: rows.clone() });
         rows
     }
 
@@ -196,10 +228,6 @@ impl ListFind {
             self.query.clear();
         }
         self.field(ui, None, crate::tr!("nav-card-filter"));
-    }
-
-    pub fn card_matches(&self, card: &Card) -> bool {
-        self.query.trim().is_empty() || has_words(&format!("{} {}", card.title, card.subtitle), &self.query)
     }
 
     fn field(&mut self, ui: &mut Ui, count: Option<(usize, usize)>, hint: &str) -> bool {
@@ -500,14 +528,24 @@ mod tests {
 
     #[test]
     fn cards_match_across_titles_and_credits_without_accents() {
+        let page = Page::Library(LibTab::Albums);
         let mut album = card("The Night");
         album.subtitle = "Solène".into();
-        let mut find = ListFind { query: "solene NIGHT".into(), ..Default::default() };
-        assert!(find.card_matches(&album));
+        let mut cards = [album, card("River")];
+        let mut find = ListFind { page: Some(page.clone()), query: "solene NIGHT".into(), ..Default::default() };
+        assert_eq!(find.cards(&page, &cards), vec![0]);
+        assert_eq!(find.cards(&page, &cards), vec![0]);
+        cards[0].subtitle = "Mira".into();
+        assert!(find.cards(&page, &cards).is_empty());
+        cards[1].subtitle = "Night • Solène".into();
+        assert_eq!(find.cards(&page, &cards), vec![1]);
         find.query.push_str(" river");
-        assert!(!find.card_matches(&album));
+        assert_eq!(find.cards(&page, &cards), vec![1]);
+        find.query.push_str(" remix");
+        assert!(find.cards(&page, &cards).is_empty());
+        assert_eq!(find.cards(&Page::Library(LibTab::Artists), &cards), vec![0, 1]);
         find.query.clear();
-        assert!(find.card_matches(&album));
+        assert_eq!(find.cards(&page, &cards), vec![0, 1]);
     }
 
     #[test]

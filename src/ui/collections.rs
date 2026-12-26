@@ -646,6 +646,9 @@ pub(super) fn pinned_first(pinned: &[String], cards: &[Card], order: impl IntoIt
         _ => None,
     };
     let mut order: Vec<usize> = order.into_iter().collect();
+    if pinned.is_empty() {
+        return order;
+    }
     // Stable: the rest keep their order.
     order.sort_by_key(|&i| rank(i).unwrap_or(usize::MAX));
     order

@@ -471,21 +471,27 @@ fn artist_text(
     // Names are found in reading order, then followed to where they're shown: right-to-left
     // text is reordered, its names with it. A right-to-left row too long for its space
     // shows its start and "…" (see `rtl_fit`), as long as the whole.
-    let shown = g.job.text.clone();
+    let shown = &g.job.text;
     let kept = match text.get(..shown.len().saturating_sub('…'.len_utf8())) {
-        Some(start) if crate::bidi::visual(text) != shown => start.len(),
+        Some(start) if crate::bidi::visual(text) != *shown => start.len(),
         _ => text.len(),
     };
     let spans = credit_spans(text, kept, crate::bidi::rtl_base(text), links);
     for (i, (l, span)) in links.iter().zip(spans).enumerate() {
         let Some(std::ops::Range { start, end }) = span else { continue };
         // An unlinked credit is looked up by name, which can't tell it from a namesake in the row.
-        let video_id = video_id.filter(|_| l.id.is_some() || !has_namesake(links, i));
-        if l.id.is_none() && video_id.is_none() {
+        let id = l.id.as_ref().filter(|id| !id.trim().is_empty());
+        let video_id = video_id.filter(|_| id.is_some() || !has_namesake(links, i));
+        if id.is_none() && video_id.is_none() {
             continue;
         }
         let c0 = shown[..start].chars().count();
         let c1 = shown[..end].chars().count();
+        // For LTR truncation egui retains the entire input in the layout job.
+        // Do not turn the ellipsis or a clipped namesake into a different artist.
+        if g.elided && g.rows.first().is_none_or(|row| c1 >= row.glyphs.len()) {
+            continue;
+        }
         let x0 = g.pos_from_cursor(egui::text::CCursor::new(c0)).min.x;
         let x1 = g.pos_from_cursor(egui::text::CCursor::new(c1)).min.x;
         if x1 - x0 < 2.0 {
@@ -498,7 +504,7 @@ fn artist_text(
             ui.painter().hline(r.x_range(), r.bottom() - 1.0, egui::Stroke::new(1.0, color));
         }
         if resp.clicked() {
-            if let Some(id) = &l.id {
+            if let Some(id) = id {
                 acts.push(Action::Open(Target::Artist(id.clone())));
             } else if let Some(video_id) = video_id {
                 let link = crate::link::Link::SongArtist { video_id: video_id.to_owned(), name: l.name.clone(), ask: 0 };
@@ -522,7 +528,11 @@ fn artist_text(
 /// spelling (Bob of "Bobby").
 fn credit_spans(text: &str, kept: usize, rtl_base: bool, links: &[Link]) -> Vec<Option<std::ops::Range<usize>>> {
     let shown = if kept < text.len() { std::borrow::Cow::Owned(format!("{}…", &text[..kept])) } else { std::borrow::Cow::Borrowed(text) };
-    let mut search_from = 0;
+    // A one-letter credit such as "A" must not link the A of "Album • A".
+    let mut search_from = text.split_once(" • ").and_then(|(label, rest)| {
+        let first = links.first()?;
+        (rest.starts_with(&first.name) && label != first.name).then_some(text.len() - rest.len())
+    }).unwrap_or(0);
     links
         .iter()
         .map(|l| {
@@ -1302,14 +1312,14 @@ pub fn card(ui: &mut Ui, c: &Card, width: f32, liked: bool, pin: Option<Side>, a
 }
 
 /// [`card`] with an explicit image size (`size.x × size.y`), using 16:9 framing when `wide`.
-pub fn card_sized(ui: &mut Ui, c: &Card, size: Vec2, wide: bool, liked: bool, pin: Option<Side>, acts: &mut Vec<Action>) {
+pub fn card_sized(ui: &mut Ui, c: &Card, size: Vec2, wide: bool, liked: bool, pin: Option<Side>, acts: &mut Vec<Action>) -> Rect {
     let (width, img_h) = (size.x, size.y);
     let portrait = c.round && matches!(c.target, Target::Artist(_)) && crate::preset::rubioh::enabled()
         && !theme::light() && crate::preset::active().chrome.bar_experiment.is_some();
     let height = img_h + if portrait { 34.0 } else { 58.0 };
     let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
     if !ui.is_rect_visible(rect) {
-        return;
+        return rect;
     }
     let resp = named(resp, &c.title).on_hover_cursor(egui::CursorIcon::PointingHand);
     // `pointer_on`, not hovered: the play button on top takes the hover, and the
@@ -1434,6 +1444,7 @@ pub fn card_sized(ui: &mut Ui, c: &Card, size: Vec2, wide: bool, liked: bool, pi
     } else if resp.clicked() && !more.clicked() {
         acts.push(Action::Open(c.target.clone()));
     }
+    rect
 }
 
 /// Whether the playlist `target` is kept downloaded (its menu's Keep downloaded).
@@ -2675,7 +2686,7 @@ pub(super) fn track_row_with_look(
         let ar = Rect::from_min_size(pos2(ax, cy - 9.0), g.size());
         ui.painter().galley(ar.min, g.clone(), album_color);
         // Album name opens the album, like the artist names.
-        if let Some(id) = &album.id {
+        if let Some(id) = album.id.as_ref().filter(|id| !id.trim().is_empty()) {
             let r = named(ui.interact(ar, resp.id.with("album"), Sense::click()), &album.name);
             let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
             if r.hovered() {
@@ -3053,12 +3064,12 @@ fn shelf_page_target(starts: &[usize], step: f32, from: f32, nudge: i32) -> f32 
 struct MixedLayout {
     xs: Vec<f32>,
     stops: Vec<f32>,
+    /// Width from each possible leading column through the last page start.
     page_widths: Vec<f32>,
     content_width: f32,
 }
 
-/// Whole-card page stops and exact per-page viewport widths for a mixed-width shelf so no
-/// card is ever sliced on the left or right edge when resting at a page stop.
+/// Whole-card page stops and the width to center at each stop of a mixed-width shelf.
 fn mixed_page_layout(widths: &[f32], gap: f32, full: f32) -> MixedLayout {
     if widths.is_empty() {
         return MixedLayout { xs: Vec::new(), stops: vec![0.0], page_widths: vec![0.0], content_width: 0.0 };
@@ -3070,37 +3081,39 @@ fn mixed_page_layout(widths: &[f32], gap: f32, full: f32) -> MixedLayout {
         x += w + gap;
     }
     let natural_width = (x - gap).max(0.0);
+    // When every card fits, line up with the square covers unless the videos need more room.
+    if natural_width <= full {
+        let square = widths.iter().copied().fold(f32::INFINITY, f32::min);
+        let (_, grid_width) = shelf_grid(full, square, gap);
+        return MixedLayout { xs, stops: vec![0.0], page_widths: vec![grid_width.max(natural_width)], content_width: natural_width };
+    }
     // Start of the final page: walk back from the last card while whole cards fit in `full`.
     let mut last_start = widths.len() - 1;
     while last_start > 0 && natural_width - xs[last_start - 1] <= full + 0.5 {
         last_start -= 1;
     }
     let mut stops = Vec::new();
-    let mut page_widths = Vec::new();
-    let mut i = 0;
-    loop {
-        if i >= last_start {
-            stops.push(xs[last_start]);
-            page_widths.push((natural_width - xs[last_start]).min(full));
-            break;
+    // Resizing can leave the shelf on a column that was a page stop at the
+    // previous width. Measure it too, without adding extra stops to the arrows.
+    let mut page_widths = Vec::with_capacity(last_start + 1);
+    let (mut next_stop, mut end) = (0, 0);
+    for i in 0..=last_start {
+        end = end.max(i + 1);
+        while end < widths.len() && xs[end] + widths[end] <= xs[i] + full + 0.5 {
+            end += 1;
         }
-        stops.push(xs[i]);
-        let mut j = i + 1;
-        while j < widths.len() && xs[j] + widths[j] <= xs[i] + full + 0.5 {
-            j += 1;
+        page_widths.push((xs[end - 1] + widths[end - 1] - xs[i]).min(full));
+        if i == next_stop || i == last_start {
+            stops.push(xs[i]);
+            next_stop = end;
         }
-        let end_x = xs[j - 1] + widths[j - 1];
-        page_widths.push((end_x - xs[i]).min(full));
-        i = j;
     }
-    let content_width = natural_width.max(*stops.last().unwrap() + *page_widths.last().unwrap());
-    MixedLayout { xs, stops, page_widths, content_width }
+    MixedLayout { xs, stops, page_widths, content_width: natural_width }
 }
 
-fn page_width_for(stops: &[f32], page_widths: &[f32], offset: f32, fallback: f32) -> f32 {
-    // Latch to the nearest page's whole-card width instead of falling back to `full` on
-    // tiny scroll offsets, so trackpad/inertia jitter never flickers cut-off cards at the edge.
-    stops
+fn page_width_for(xs: &[f32], page_widths: &[f32], offset: f32, fallback: f32) -> f32 {
+    // Latch to the nearest leading column so small trackpad offsets don't flicker.
+    xs
         .iter()
         .zip(page_widths)
         .min_by(|(a, _), (b, _)| (*a - offset).abs().total_cmp(&(*b - offset).abs()))
@@ -3134,22 +3147,114 @@ pub fn shelf_visible(full: f32, item_width: f32, gap: f32) -> usize {
     ((full + gap) / (item_width + gap) + 1e-3).floor().max(1.0) as usize
 }
 
+/// Snap the grid origin first. At a half pixel the scrolled content
+/// and its clip can otherwise round in opposite directions on later pages.
+fn center_shelf(ui: &mut Ui, full: f32, grid_width: f32) {
+    use egui::emath::GuiRounding as _;
+    let spare = (full - grid_width).max(0.0);
+    let left = ui.cursor().left();
+    let origin = (left + spare * 0.5).round_to_pixels(ui.pixels_per_point());
+    ui.add_space((origin - left).clamp(0.0, spare));
+}
+
+/// A short row starts in the same column as a full one, even when it is the only row.
+fn shelf_grid(full: f32, item_width: f32, gap: f32) -> (usize, f32) {
+    let columns = shelf_visible(full, item_width, gap);
+    (columns, (columns as f32 * (item_width + gap) - gap).min(full))
+}
+
+/// Center the grid as a unit so an incomplete final row keeps its columns.
+pub(super) fn cover_grid(ui: &mut Ui, count: usize, side: f32, spacing: Vec2, add: impl FnOnce(&mut Ui)) {
+    if count == 0 {
+        return;
+    }
+    let full = ui.available_width();
+    let (_, width) = shelf_grid(full, side, spacing.x);
+    ui.horizontal_top(|ui| {
+        center_shelf(ui, full, width);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = spacing;
+            add(ui);
+        });
+    });
+}
+
+/// A logical leading column survives changes in card width. Keep the end pinned
+/// only if it was explicitly reached, never because a wider window clamped us.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct ShelfPosition {
+    pub(super) column: usize,
+    inset: f32,
+    end: bool,
+    card: Option<egui::Id>,
+}
+
+impl ShelfPosition {
+    fn at(xs: &[f32], offset: f32, last: f32) -> Self {
+        if offset < 0.5 || xs.is_empty() {
+            return Self::default();
+        }
+        let column = xs.partition_point(|&x| x <= offset + 0.5).saturating_sub(1);
+        Self { column, inset: (offset - xs[column]).max(0.0), end: offset >= last - 0.5, card: None }
+    }
+
+    // Ordinary card shelves have one target per column, including wide videos.
+    // Keep an ID only for a moved row, and scan only when its feed is replaced.
+    fn card_id(target: &Target) -> egui::Id {
+        let id = match target {
+            Target::Song(track) => &track.id,
+            Target::Album(id) | Target::Playlist(id) | Target::Artist(id) => id,
+        };
+        egui::Id::unique((std::mem::discriminant(target), id))
+    }
+
+    pub(super) fn remember_card(&mut self, cards: &[&Card]) {
+        if !self.end && *self != Self::default() {
+            self.card = cards.get(self.column).map(|c| Self::card_id(&c.target));
+        }
+    }
+
+    pub(super) fn relocate(&mut self, cards: &[&Card]) {
+        if let Some(id) = self.card.take() {
+            self.column = cards.iter().position(|c| Self::card_id(&c.target) == id)
+                .unwrap_or_else(|| self.column.min(cards.len().saturating_sub(1)));
+        }
+    }
+
+    fn offset(self, xs: &[f32], last: f32) -> f32 {
+        if self.end {
+            last
+        } else {
+            (xs.get(self.column).copied().unwrap_or(last) + self.inset).min(last)
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ShelfFrame {
+    position: ShelfPosition,
+    width: f32,
+    offset: f32,
+}
+
+pub(super) fn restore_shelf(ctx: &egui::Context, id: &str, position: ShelfPosition) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique(("hscroll", id)), position));
+}
+
+pub(super) fn shelf_position(ctx: &egui::Context, id: &str) -> Option<ShelfPosition> {
+    ctx.data(|d| d.get_temp::<ShelfFrame>(egui::Id::unique(("hscroll", id))).map(|s| s.position))
+}
+
 /// Horizontal scroller that animates between aligned pages of cards or song columns.
 pub fn h_scroll<R>(ui: &mut Ui, id: &str, nudge: i32, count: usize, item_width: f32, gap: f32, add: impl FnOnce(&mut Ui) -> R) -> (R, bool) {
     let step = item_width + gap;
     let full = ui.available_width();
-    let visible = shelf_visible(full, item_width, gap);
-    // Only whole cards or columns show: one cut off at the edge looks broken, not like a
-    // hint that there's more (the arrows say that).
-    let viewport = (visible as f32 * step - gap).min(full);
+    let (visible, grid_width) = shelf_grid(full, item_width, gap);
     let starts = shelf_page_starts(count, visible);
     let stops: Vec<f32> = starts.iter().map(|&s| s as f32 * step).collect();
-    let page_widths = vec![viewport; stops.len()];
     let xs: Vec<f32> = (0..count).map(|i| i as f32 * step).collect();
-    let last_start = *starts.last().unwrap();
-    // Give the last page enough trailing room to land exactly on its first item.
-    let content_width = (last_start as f32 * step + viewport).max(count as f32 * step - gap);
-    h_scroll_with(ui, id, nudge, full, content_width, &xs, &stops, &page_widths, count > visible, add)
+    let content_width = (count as f32 * step - gap).max(0.0);
+    h_scroll_with(ui, id, nudge, full, content_width, &xs, &stops, &[grid_width], count > visible, add)
 }
 
 /// Horizontal scroller supporting mixed card widths in a single shelf without cutting off cards.
@@ -3180,7 +3285,9 @@ fn h_scroll_with<R>(
 ) -> (R, bool) {
     let sid = egui::Id::unique(("hscroll", id));
     let reveal = ui.ctx().data_mut(|d| d.remove_temp::<usize>(shelf_reveal_id(id)));
-    let (inner, arrows, reached_end) = scroll_strip(ui, sid, reveal, nudge, full, content_width, xs, stops, page_widths, has_more, add);
+    let (inner, arrows, reached_end) = ui.horizontal_top(|ui| {
+        scroll_strip(ui, sid, reveal, nudge, full, content_width, xs, stops, page_widths, has_more, add)
+    }).inner;
     let was = ui.ctx().data_mut(|d| std::mem::replace(d.get_temp_mut_or_default(shelf_arrows_id(id)), arrows));
     if was != arrows {
         ui.ctx().request_repaint();
@@ -3210,6 +3317,11 @@ fn scroll_strip<R>(
     // always appear to start from zero.
     let state_id = ui.make_persistent_id(egui::IdSalt::new(sid));
     let current = egui::scroll_area::State::load(ui.ctx(), state_id).map_or(0.0, |s| s.clamped_offset().x);
+    let (previous, restore) = ui.ctx().data_mut(|d| (d.get_temp::<ShelfFrame>(sid), d.remove_temp::<ShelfPosition>(sid)));
+    let last = *stops.last().unwrap_or(&0.0);
+    let resize = previous.filter(|p| p.width != full && p.position != ShelfPosition::default()).map(|p| p.position);
+    let remap = restore.or(resize);
+    let current = remap.map_or(current, |p| p.offset(xs, last));
     let target_id = sid.with("target");
     let coast_id = sid.with("coast");
     // Calls off a glide: the arrows' and a flick's.
@@ -3222,6 +3334,14 @@ fn scroll_strip<R>(
     // page on from where it is now, not from where a flick would have stopped.
     let mut target: Option<f32> = ui.ctx().data(|d| d.get_temp(target_id));
     let mut coast: Option<f32> = ui.ctx().data(|d| d.get_temp(coast_id));
+    // Kinetic physics still use the previous frame's max. A valid new end
+    // would otherwise spring back towards the old one after narrowing.
+    if remap.is_some() {
+        stop_glide(ui.ctx());
+        target = None;
+        coast = None;
+        egui::scroll_area::State::default().store(ui.ctx(), state_id);
+    }
     let mut go = None;
     if nudge != 0 {
         let t = shelf_offset_target(stops, target.unwrap_or(current), nudge);
@@ -3243,13 +3363,16 @@ fn scroll_strip<R>(
             d.remove::<f32>(coast_id);
         });
     }
-    // Clip to whole cards for the active/target page rather than falling back to `full`.
-    let size_id = sid.with("size");
-    let mut held = None;
+    // Center the columns, but keep the empty slots outside the drag and scroll area.
+    let grid_width = page_width_for(xs, page_widths, target.unwrap_or(current), full);
+    center_shelf(ui, full, grid_width);
+    let viewport = grid_width.min(content_width);
+    let height_id = sid.with("height");
+    let mut held = remap.map(|_| current).filter(|_| go.is_none());
     // The shelf's own drag would take an up-and-down swipe too and the page wouldn't move,
     // so the drag is handled here instead, over the cards as last laid out (only as tall
     // as they are, so it doesn't reach the shelves below).
-    let cards = ui.ctx().data(|d| d.get_temp::<Vec2>(size_id)).map(|size| Rect::from_min_size(ui.cursor().min, size));
+    let cards = ui.ctx().data(|d| d.get_temp::<f32>(height_id)).map(|height| Rect::from_min_size(ui.cursor().min, vec2(viewport, height)));
     let drag = cards.map_or(ShelfDrag::Idle, |rect| {
         let resp = ui.interact(rect, sid.with("drag"), Sense::DRAG);
         shelf_drag(ui, &resp, sid.with("axis"))
@@ -3260,7 +3383,6 @@ fn scroll_strip<R>(
         (target, coast) = (None, None);
         stop_glide(ui.ctx());
     }
-    let viewport = page_width_for(stops, page_widths, target.unwrap_or(current), full);
     let drag_max = (content_width - viewport).max(0.0);
     match drag {
         ShelfDrag::Move(dx) => {
@@ -3302,9 +3424,19 @@ fn scroll_strip<R>(
         ui.set_min_width(content_width);
         add(ui)
     }).inner);
+    let offset = target.unwrap_or(out.state.clamped_offset().x);
+    // Keep an unclamped reference through intermediate widths until a user actually moves.
+    let position = if go.is_none() && remap.is_some() && (offset - current).abs() < 0.5 {
+        remap.unwrap_or_default()
+    } else if let Some(old) = previous.filter(|s| (s.offset - offset).abs() < 0.5 && remap.is_none()) {
+        old.position
+    } else {
+        ShelfPosition::at(xs, offset, last)
+    };
     ui.ctx().data_mut(|d| {
+        d.insert_temp(sid, ShelfFrame { position, width: full, offset });
         // Not `inner_rect`'s height: that's all the room left below, over the next shelves.
-        d.insert_temp(size_id, vec2(out.inner_rect.width(), out.content_size.y));
+        d.insert_temp(height_id, out.content_size.y);
     });
     // For the header's next frame: it's drawn before the shelf.
     let at = target.unwrap_or(out.state.clamped_offset().x);
@@ -3730,21 +3862,97 @@ mod shelf_scroll_tests {
         let widths = [180.0, 320.0, 180.0, 320.0, 180.0, 320.0];
         let layout = mixed_page_layout(&widths, 18.0, 900.0);
         assert_eq!(layout.stops, [0.0, 734.0]);
-        assert_eq!(layout.page_widths, [716.0, 856.0]);
+        assert_eq!(layout.page_widths, [716.0, 856.0, 716.0, 856.0]);
         assert_eq!(layout.content_width, 1590.0);
         assert_eq!(shelf_offset_target(&layout.stops, 0.0, 1), 734.0);
         assert_eq!(shelf_offset_target(&layout.stops, 734.0, -1), 0.0);
 
         // Micro scroll offsets keep the page's whole-card width instead of snapping to `full`.
-        assert_eq!(page_width_for(&layout.stops, &layout.page_widths, 0.0, 900.0), 716.0);
-        assert_eq!(page_width_for(&layout.stops, &layout.page_widths, 12.0, 900.0), 716.0);
-        assert_eq!(page_width_for(&layout.stops, &layout.page_widths, 733.0, 900.0), 856.0);
+        assert_eq!(page_width_for(&layout.xs, &layout.page_widths, 0.0, 900.0), 716.0);
+        assert_eq!(page_width_for(&layout.xs, &layout.page_widths, 12.0, 900.0), 716.0);
+        assert_eq!(page_width_for(&layout.xs, &layout.page_widths, 733.0, 900.0), 856.0);
 
         // Four cards: last page starts on card 1 (320, 180, 320) instead of leaving card 3 alone or slicing card 0.
         let four = mixed_page_layout(&widths[..4], 18.0, 900.0);
         assert_eq!(four.stops, [0.0, 198.0]);
         assert_eq!(four.page_widths, [716.0, 856.0]);
         assert_eq!(four.content_width, 1054.0);
+    }
+
+    #[test]
+    fn resizing_a_mixed_shelf_keeps_only_whole_cards_from_the_old_page_start() {
+        let widths = [180.0, 320.0, 180.0, 320.0, 180.0, 180.0, 180.0, 320.0, 180.0, 180.0];
+        let offset = mixed_page_layout(&widths, 18.0, 1149.0).stops[1];
+        let narrow = mixed_page_layout(&widths, 18.0, 836.0);
+        assert!(!narrow.stops.contains(&offset));
+        assert_eq!(page_width_for(&narrow.xs, &narrow.page_widths, offset, 836.0), 576.0);
+    }
+
+    #[test]
+    fn resizing_keeps_short_shelves_on_the_first_grid_column() {
+        use egui::{Pos2, RawInput, Rect, Sense, vec2};
+        let ctx = egui::Context::default();
+        for (width, columns) in [(1636.0, 8), (1149.0, 5), (1169.0, 5), (1170.0, 6), (800.0, 4), (575.0, 2), (576.0, 3)] {
+            let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width + 260.0, 600.0))), ..Default::default() };
+            ctx.run_ui(raw, |ui| {
+                ui.horizontal_top(|ui| {
+                    ui.add_space(260.0);
+                    ui.vertical(|ui| {
+                        let available = ui.available_rect_before_wrap();
+                        let mut row = |id: &str, widths: &[f32]| {
+                            super::h_scroll_widths(ui, id, 0, widths, 18.0, |ui| {
+                                ui.spacing_mut().item_spacing.x = 18.0;
+                                let mut covers = Rect::NOTHING;
+                                for &width in widths {
+                                    let (r, _) = ui.allocate_exact_size(vec2(width, 180.0), Sense::click());
+                                    if ui.is_rect_visible(r) {
+                                        covers = covers.union(r);
+                                    }
+                                }
+                                covers
+                            }).0
+                        };
+                        let recaps = row("recaps", &[180.0; 3]);
+                        let albums = row("albums", &[180.0; 10]);
+                        let last = row("mixed", &[320.0, 180.0]);
+                        assert_eq!(albums.width(), 198.0 * columns as f32 - 18.0);
+                        assert!((albums.center().x - available.center().x).abs() <= 0.5);
+                        assert_eq!(recaps.left(), albums.left());
+                        assert_eq!(recaps.width(), 198.0 * columns.min(3) as f32 - 18.0);
+                        if columns >= 3 {
+                            assert_eq!(last.left(), albums.left());
+                        } else {
+                            assert!((last.center().x - available.center().x).abs() <= 0.5);
+                        }
+                        assert_eq!(last.width(), 518.0);
+                        assert_eq!(super::shelf_arrows(ui, "recaps", false), (false, columns < 3));
+                    });
+                });
+            }).drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
+    fn wrapped_covers_keep_short_rows_aligned_even_when_alone() {
+        use egui::{Pos2, RawInput, Rect, Sense, vec2};
+        let ctx = egui::Context::default();
+        let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(850.0, 660.0))), ..Default::default() };
+        ctx.run_ui(raw, |ui| {
+            let mut cells = [Rect::NOTHING; 5];
+            super::cover_grid(ui, cells.len(), 180.0, vec2(20.0, 22.0), |ui| {
+                for cell in &mut cells {
+                    *cell = ui.allocate_exact_size(vec2(180.0, 238.0), Sense::click()).0;
+                }
+            });
+            assert_eq!(cells[0].left(), 35.0);
+            assert_eq!(cells[3].right(), 815.0);
+            assert_eq!(cells[4].left(), cells[0].left());
+            assert!(cells[4].top() > cells[0].bottom());
+            super::cover_grid(ui, 1, 180.0, vec2(20.0, 22.0), |ui| {
+                let (only, _) = ui.allocate_exact_size(vec2(180.0, 100.0), Sense::click());
+                assert_eq!(only.left(), cells[0].left());
+            });
+        }).drop_without_applying_deltas();
     }
 
     #[test]
@@ -3783,6 +3991,7 @@ mod shelf_touch_tests {
     /// or a mouse.
     struct Page {
         ctx: egui::Context,
+        screen_width: f32,
         time: f64,
         /// Room above the shelves; changing it moves them on the page.
         above: f32,
@@ -3820,7 +4029,7 @@ mod shelf_touch_tests {
 
     impl Page {
         fn new(touch_screen: bool) -> Self {
-            let mut p = Self { ctx: egui::Context::default(), time: 0.0, above: 100.0, nudge: 0, count: 20, more: false, arrows: (false, false), card: 150.0, key: "shelf-a".into(), cards: [Rect::NOTHING; 2], start: [Pos2::ZERO; 2], clicks: 0 };
+            let mut p = Self { ctx: egui::Context::default(), screen_width: 800.0, time: 0.0, above: 100.0, nudge: 0, count: 20, more: false, arrows: (false, false), card: 150.0, key: "shelf-a".into(), cards: [Rect::NOTHING; 2], start: [Pos2::ZERO; 2], clicks: 0 };
             if touch_screen {
                 // A touch elsewhere first, so the page knows there's a touch screen.
                 p.frame(vec![touch(TouchPhase::Start, pos2(790.0, 590.0)), touch(TouchPhase::End, pos2(790.0, 590.0))]);
@@ -3831,7 +4040,7 @@ mod shelf_touch_tests {
         }
 
         fn frame(&mut self, events: Vec<Event>) {
-            let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), time: Some(self.time), predicted_dt: 1.0 / 60.0, events, ..Default::default() };
+            let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(self.screen_width, 600.0))), time: Some(self.time), predicted_dt: 1.0 / 60.0, events, ..Default::default() };
             self.time += 1.0 / 60.0;
             let ctx = self.ctx.clone();
             let key = self.key.clone();
@@ -4063,6 +4272,19 @@ mod shelf_touch_tests {
     }
 
     #[test]
+    fn a_centered_shelf_drags_from_its_right_edge_but_not_its_left_margin() {
+        let mut p = Page::new(false);
+        p.card = 166.0;
+        p.idle(3);
+        p.start[0] = p.cards[0].min;
+        assert_eq!(p.start[0].x, 53.0);
+        let margin = p.drag(LEFT, p.on(0, 35.0), vec2(-25.0, 0.0), 4);
+        assert_eq!(margin.shelf[0], 0.0);
+        let edge = p.drag(LEFT, p.on(0, 730.0), vec2(-140.0, 0.0), 6);
+        assert!(edge.shelf[0] > 100.0);
+    }
+
+    #[test]
     fn a_card_wider_than_the_page_dragged_aside_can_be_sent_back() {
         let mut p = Page::new(false);
         (p.count, p.card) = (1, 1000.0);
@@ -4074,6 +4296,41 @@ mod shelf_touch_tests {
         p.nudge = -1;
         p.idle(90);
         assert_eq!(p.arrows, (false, false), "sent back");
+    }
+
+    #[test]
+    fn a_shelf_restores_its_end_after_widening_even_if_every_card_fit() {
+        let mut p = Page::new(false);
+        p.count = 10;
+        p.nudge = 1;
+        p.idle(90);
+        p.nudge = 1;
+        p.idle(90);
+        let last = p.seen().shelf[0];
+        assert!(last > 0.0);
+        assert_eq!(p.arrows, (true, false));
+        for w in [1110.0, 1800.0, 800.0] {
+            p.screen_width = w;
+            p.idle(60);
+        }
+        assert_eq!(p.arrows, (true, false));
+        assert!((p.seen().shelf[0] - last).abs() < 0.5);
+    }
+
+    #[test]
+    fn a_visit_can_restore_and_clear_a_moved_shelf_without_touching_its_neighbor() {
+        let mut p = Page::new(false);
+        p.nudge = 1;
+        p.idle(90);
+        let middle = super::shelf_position(&p.ctx, &p.key).unwrap();
+        let x = p.seen().shelf[0];
+        assert!(x > 0.0 && !middle.end);
+        super::restore_shelf(&p.ctx, &p.key, super::ShelfPosition::default());
+        p.idle(60);
+        assert_eq!(p.seen().shelf[0], 0.0);
+        super::restore_shelf(&p.ctx, &p.key, middle);
+        p.idle(60);
+        assert_eq!(p.seen().shelf, [x, 0.0]);
     }
 
     #[test]
@@ -4459,6 +4716,14 @@ mod credit_tests {
     /// The row as shown, and where each credit's name sits in it.
     fn spans(text: &str, links: &[Link]) -> (String, Vec<Option<std::ops::Range<usize>>>) {
         (crate::bidi::visual(text).into_owned(), credit_spans(text, text.len(), crate::bidi::rtl_base(text), links))
+    }
+
+    #[test]
+    fn a_short_credit_does_not_link_the_type_prefix() {
+        let links = [crate::model::Link { name: "A".to_owned(), id: Some("UC1".into()) }];
+        let text = "Album • A";
+        let spans = super::credit_spans(text, text.len(), false, &links);
+        assert_eq!(spans[0], Some(text.len() - 1..text.len()));
     }
 
     #[test]

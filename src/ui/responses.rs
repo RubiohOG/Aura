@@ -179,6 +179,10 @@ impl App {
                         self.backend.request(Req::Link { link, to: LinkUse::Preview });
                     }
                 }
+                // A restricted query should not also be submitted to general search.
+                None if self.input_scope() != Scope::Everywhere => {}
+                #[cfg(debug_assertions)]
+                None if super::dev::fixture::enabled() && !self.scoped.is_empty() => {}
                 // An empty box signed in shows the account's recent searches.
                 None if !q.is_empty() || self.logged_in => self.backend.request(Req::Suggest { query: q, round: self.suggest_round }),
                 None => {}
@@ -255,8 +259,18 @@ impl App {
         }
     }
 
-    fn on_resp(&mut self, r: Resp, now: f64) {
+    pub(super) fn on_resp(&mut self, r: Resp, now: f64) {
         match r {
+            Resp::HomeReply { load, reply } => {
+                if load != self.home_load {
+                    return;
+                }
+                match *reply {
+                    Resp::Offline => self.on_offline(Some(load)),
+                    Resp::Error(e) => self.on_error(e, Some(load), false),
+                    other => self.on_resp(other, now),
+                }
+            }
             // Parsed before Show music videos on Home changed: it would bring back what the
             // switch took away (or the other way round), and be cached under the new setting.
             Resp::Home(page) if home_is_stale(&page, self.home_videos) => {}
@@ -271,15 +285,23 @@ impl App {
                     }
                     h.shelves.extend(page.shelves);
                     h.continuation = page.continuation.filter(|next| next != &token);
+                    if self.page == Page::Home {
+                        self.navigation.more_home_arrived(self.page_scrolled);
+                    }
                     self.discover.invalidate();
                 }
             }
             Resp::Explore(e) => {
                 self.explore = Some(e);
-                self.loading = false;
+                if matches!(self.page, Page::Explore | Page::NewReleases) {
+                    self.loading = false;
+                }
             }
             Resp::Mood(m) => {
-                if self.page == Page::Mood(m.params.clone()) {
+                if let Page::Mood(params) = &self.page {
+                    if *params != m.params {
+                        return;
+                    }
                     self.loading = false;
                 }
                 self.mood = Some(m);
@@ -323,11 +345,20 @@ impl App {
                         self.play_list(r.tracks.clone(), 0);
                     }
                 }
+                // A late reply for the previous query must not replace the results
+                // on screen, or clear a different page's loading indicator.
+                if let Page::Search(q) = &self.page {
+                    if *q != r.query {
+                        return;
+                    }
+                    if self.scope_for(q) == Scope::Everywhere {
+                        self.loading = false;
+                    }
+                }
                 self.search = Some(r);
-                self.loading = false;
             }
             // Kept while its search is the page shown.
-            Resp::SearchIn(r) if self.page == Page::Search(r.query.clone()) => {
+            Resp::SearchIn(r) if matches!(&self.page, Page::Search(q) if *q == r.query) => {
                 if self.scope_for(&r.query) == r.scope {
                     self.loading = false;
                 }
@@ -349,8 +380,8 @@ impl App {
                 self.toast(if pinned { crate::tr!("status-speed-dial-pinned") } else { crate::tr!("status-speed-dial-unpinned") });
                 // The shelf is YouTube Music's to fill: ask for it again so a pinned item
                 // shows where it now belongs, and one unpinned that isn't played anymore goes.
-                if self.page == Page::Home && !self.home_mood {
-                    self.request_home(None);
+                if self.page == Page::Home && self.navigation.home_filter().is_none() {
+                    self.request_home();
                 } else {
                     // Picked up by the next visit to Home.
                     self.home_stale = true;
@@ -383,6 +414,14 @@ impl App {
             Resp::CollectionMore { id, load, tracks, set_ids, more, failed } => {
                 self.collection_more(id, load, tracks, set_ids, more, failed);
             }
+            Resp::SearchArtist(mut artist, asked) => {
+                if self.search_artist.as_ref().is_some_and(|shown| shown.id == artist.id) {
+                    if let Some(channel) = &artist.channel_id {
+                        artist.subscribed = self.subscriptions.shown(channel, artist.subscribed, asked);
+                    }
+                    self.search_artist = Some(artist);
+                }
+            }
             Resp::Artist(mut a) => {
                 // A slow answer for an artist left meanwhile doesn't replace the one on screen.
                 if matches!(&self.page, Page::Artist(id) if *id != a.id) {
@@ -394,6 +433,7 @@ impl App {
                 // Asked for before a subscribe here was answered, it can be from before that.
                 if let Some(channel) = &a.channel_id {
                     a.subscribed = self.subscriptions.shown(channel, a.subscribed, a.asked);
+                    self.set_subscription(channel, a.subscribed);
                 }
                 self.artist = Some(a);
             }
@@ -435,7 +475,9 @@ impl App {
                 for id in edited {
                     self.sync_card_count(&id);
                 }
-                self.loading = false;
+                if matches!(self.page, Page::Library(LibTab::Playlists | LibTab::Albums | LibTab::Artists | LibTab::Podcasts)) {
+                    self.loading = false;
+                }
             }
             Resp::DiscoverHistory(ticket, tracks) => {
                 if self.discover.history(ticket, tracks)
@@ -449,7 +491,9 @@ impl App {
             Resp::DiscoverReleases(ticket, releases) => self.discover.releases(ticket, releases),
             Resp::History(h) => {
                 self.history = Some(h);
-                self.loading = false;
+                if self.page == Page::Library(LibTab::History) {
+                    self.loading = false;
+                }
             }
             Resp::UploadDeleted(t) => {
                 self.set_uploads(t);
@@ -838,9 +882,7 @@ impl App {
             Resp::Subscribed { channel_id, on, ok } => {
                 // As it now stands, over a reload fetched before the change.
                 let now = self.subscriptions.finish(&channel_id, on, ok);
-                if let Some(a) = self.artist.as_mut().filter(|a| a.channel_id.as_deref() == Some(&channel_id)) {
-                    a.subscribed = now;
-                }
+                self.set_subscription(&channel_id, now);
                 // Library › Artists lists it now (or no longer).
                 if ok {
                     self.request_library();
@@ -1048,6 +1090,15 @@ impl App {
         self.on_error(super::offline_text(here).to_owned(), load, true);
     }
 
+    pub(super) fn set_subscription(&mut self, channel: &str, subscribed: bool) {
+        if let Some(artist) = self.artist.as_mut().filter(|a| a.channel_id.as_deref() == Some(channel)) {
+            artist.subscribed = subscribed;
+        }
+        if let Some(artist) = self.search_artist.as_mut().filter(|a| a.channel_id.as_deref() == Some(channel)) {
+            artist.subscribed = subscribed;
+        }
+    }
+
     /// A search's next page: only into the results it was asked for, and only if that
     /// section still waits on the same token (a refresh or another query since, it's stale).
     fn more_search(&mut self, query: String, scope: Scope, section: SearchSection, token: String, tracks: Vec<Track>, continuation: Option<String>) {
@@ -1084,7 +1135,19 @@ impl App {
         if chips.is_empty() {
             chips = self.home.as_ref().map(|h| h.chips.clone()).unwrap_or_default();
         }
+        // Selected chips carry a deselect endpoint. Keep their original selection
+        // parameter available while switching quickly or navigating through history.
+        if let Some(filter) = self.navigation.home_filter() {
+            for chip in &mut chips {
+                if chip.selected {
+                    chip.params = Some(filter.to_owned());
+                } else if chip.params.as_deref() == Some(filter) {
+                    chip.selected = true;
+                }
+            }
+        }
         self.discover.invalidate();
+        self.navigation.restore_rows = true;
         self.home = Some(HomeState {
             chips,
             shelves: page.shelves,
@@ -1100,7 +1163,7 @@ impl App {
             self.loading = false;
         }
         // Kept for the next launch, unless a mood filters it.
-        if let Some(h) = self.home.as_ref().filter(|h| !self.home_mood && !h.shelves.is_empty() && !h.chips.iter().any(|c| c.selected)) {
+        if let Some(h) = self.home.as_ref().filter(|h| self.navigation.home_filter().is_none() && !h.shelves.is_empty() && !h.chips.iter().any(|c| c.selected)) {
             let cache = super::HomeCache {
                 account: self.backend.history_account(),
                 logged_in: self.logged_in,
@@ -1354,6 +1417,7 @@ impl App {
         self.related.sync_account(self.backend.api().epoch());
         self.suggested.sync_account(self.backend.api().epoch());
         let recovering = v && !self.logged_in && self.limited_start;
+        let was_scoped = matches!(&self.page, Page::Search(q) if self.scope_for(q) != Scope::Everywhere);
         self.limited_start = false;
         self.logged_in = v;
         super::saved::reset(v);
@@ -1374,8 +1438,15 @@ impl App {
         self.library = None;
         self.history = None;
         self.discover = self.discover.next();
+        self.navigation.reset_account();
+        self.find.restore_filter(&self.page, String::new());
         self.uploads = None;
         self.scoped.clear();
+        self.search_artist = None;
+        self.search_draft_scope = None;
+        if !v {
+            self.search_scope = Default::default();
+        }
         // Whether it's subscribed is this account's (or channel's) to say.
         self.artist = None;
         self.subscriptions = Default::default();
@@ -1405,16 +1476,14 @@ impl App {
         (self.link_pending, self.link_preview) = (None, None);
         // History, Uploads and a search's Library or Uploads tab went above: asked for again
         // with a new load, so the page waits for this account's and its failure shows.
-        let scoped = matches!(&self.page, Page::Search(q) if self.scope_for(q) != Scope::Everywhere);
-        if self.page_list().is_some() || scoped || matches!(self.page, Page::Artist(_) | Page::Library(LibTab::History | LibTab::Uploads)) {
+        if self.page_list().is_some() || was_scoped || matches!(self.page, Page::Artist(_) | Page::Library(LibTab::History | LibTab::Uploads)) {
             self.refresh();
         }
         self.home = None;
         self.home_loading = true;
-        self.home_mood = false;
         // The last account's: the next launch waits for this one's.
         super::HomeCache::store(self.backend.data_dir(), None);
-        self.request_home(None);
+        self.request_home();
         if v {
             self.request_library();
             self.request_liked(false);
@@ -1451,7 +1520,8 @@ impl App {
         }
         let (page, home) = ends_waits(load, self.page_load, self.home_load, self.page == Page::Home);
         // A page still waiting for its first data shows a retry instead of loading forever.
-        if page && self.page_waiting() {
+        let usable_home = self.page == Page::Home && self.home.as_ref().is_some_and(|h| !h.shelves.is_empty());
+        if page && self.page_waiting() && !usable_home {
             self.load_failed = true;
             self.offline = offline;
         }

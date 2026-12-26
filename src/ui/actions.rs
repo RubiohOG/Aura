@@ -200,6 +200,8 @@ impl App {
                 }
             }
             Action::Go(p) => self.go(p),
+            Action::SearchIn(q, scope) => self.submit_search(q, scope),
+            Action::SearchCategory(section) => self.select_search_category(section),
             Action::AccountSettings => {
                 self.go(Page::Settings);
                 self.settings_tab = super::pages::SettingsTab::Account;
@@ -520,30 +522,25 @@ impl App {
                 }
             }
             Action::SpeedDial(target, pin) => self.backend.request(Req::SpeedDial { target, pin }),
-            Action::Subscribe(on) => {
+            Action::Subscribe(on) | Action::SubscribeFromSearch(_, on) => {
+                let channel = match &a {
+                    Action::SubscribeFromSearch(id, _) => self.search_artist.as_ref()
+                        .filter(|artist| artist.id == *id && artist.subscribed != on)
+                        .and_then(|artist| artist.channel_id.clone()),
+                    _ => self.artist.as_ref().filter(|artist| artist.subscribed != on).and_then(|artist| artist.channel_id.clone()),
+                };
                 if !self.logged_in {
                     self.toast(crate::tr!("status-sign-in-subscribe"));
-                } else if let Some(a) = self.artist.as_mut().filter(|a| a.subscribed != on)
-                    && let Some(channel_id) = a.channel_id.clone()
+                } else if let Some(channel_id) = channel
                     // One at a time, and not queued: the pill is greyed out while one runs.
                     && self.subscriptions.start(&channel_id, on)
                 {
                     // Shown at once; put back if YouTube Music refuses it.
-                    a.subscribed = on;
+                    self.set_subscription(&channel_id, on);
                     self.backend.request(Req::Subscribe { channel_id, on });
                 }
             }
-            Action::HomeChip(params) => {
-                self.home_loading = true;
-                if let Some(h) = &mut self.home {
-                    h.shelves.clear();
-                    for c in &mut h.chips {
-                        c.selected = false;
-                    }
-                }
-                self.home_mood = params.is_some();
-                self.request_home(params);
-            }
+            Action::HomeChip(params) => self.select_home_filter(params),
             Action::OpenNowPlaying(open) => {
                 if self.current().is_some() {
                     self.set_np_open(open);
@@ -750,7 +747,10 @@ impl App {
         // In a text box, Ctrl+arrows move the cursor by words (and lines) instead; on a
         // focused button or slider they still skip and change the volume.
         let editing = ctx.text_edit_focused();
+        let covered = player_covered(self.palette.is_open(), modal_open, backup_prompt_open);
+        let popup = egui::Popup::is_any_open(ctx);
         let i = ctx.input(|i| {
+            let direction = history_key(&i.events, editing || self.search_focused || covered || popup);
             // Once per press, and not with Ctrl+F and the like, which mean something else.
             let k = |key: egui::Key| {
                 !typing
@@ -760,10 +760,8 @@ impl App {
             let shift = |key| k(key) && i.modifiers.shift;
             (
                 k(egui::Key::Space),
-                (!backup_prompt_open && i.pointer.button_pressed(egui::PointerButton::Extra1))
-                    || (i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft)),
-                (!backup_prompt_open && i.pointer.button_pressed(egui::PointerButton::Extra2))
-                    || (i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight)),
+                (!covered && !popup && i.pointer.button_pressed(egui::PointerButton::Extra1)) || direction == Some(HistoryKey::Back),
+                (!covered && !popup && i.pointer.button_pressed(egui::PointerButton::Extra2)) || direction == Some(HistoryKey::Forward),
                 ctrl(egui::Key::ArrowRight) || shift(egui::Key::N),
                 ctrl(egui::Key::ArrowLeft) || shift(egui::Key::P),
                 k(egui::Key::L),
@@ -791,7 +789,6 @@ impl App {
         // focus with them (or its cursor, in a text box), and a menu, a dialog or the
         // palette is in front of the player. The backup-stream prompt counts from the frame
         // it opens, before egui has its modal layer.
-        let covered = player_covered(self.palette.is_open(), modal_open, backup_prompt_open);
         if !typing && !covered {
             let seeks: Vec<(bool, bool)> = ctx.input(|i| {
                 i.events
@@ -865,6 +862,27 @@ impl App {
                 // Just the drag.
             } else if self.fullscreen {
                 self.set_fullscreen(ctx, false);
+            } else if !self.np_open && !self.settings_open && !covered
+                && (self.search_focused || (!editing && matches!(&self.page, Page::Search(q) if *q != self.search_text)))
+            {
+                if self.search_focused && super::shell::suggesting_any(self) {
+                    // egui releases focus before the UI pass. Keep editing on the first Esc.
+                    self.suggest_dismissed = true;
+                    self.suggest_sel = None;
+                    self.suggest_due = None;
+                    self.search_refocus = true;
+                } else {
+                    self.reset_search();
+                    // A second Escape cancels the draft without reopening suggestions.
+                    if self.search_focused {
+                        ctx.memory_mut(|m| {
+                            if let Some(id) = m.focused() {
+                                m.surrender_focus(id);
+                            }
+                        });
+                    }
+                    self.search_focused = false;
+                }
             } else if self.settings_open && !self.np_open {
                 // A search first, then Settings itself.
                 if self.settings_query.is_empty() {
@@ -1149,6 +1167,34 @@ pub(super) struct BareKeys {
     pub tenth: Option<u8>,
 }
 
+#[derive(Debug, PartialEq)]
+enum HistoryKey {
+    Back,
+    Forward,
+}
+
+/// Read modifiers at key-down, even if Option was released in the same frame.
+/// Editors own word navigation and selection. Holding a key visits only one page.
+fn history_key(events: &[egui::Event], blocked: bool) -> Option<HistoryKey> {
+    use egui::Key;
+    if blocked {
+        return None;
+    }
+    events.iter().find_map(|event| {
+        let egui::Event::Key { key, pressed: true, repeat: false, modifiers: m, .. } = event else { return None };
+        if m.shift || m.ctrl {
+            return None;
+        }
+        match key {
+            Key::ArrowLeft if m.alt && !m.command => Some(HistoryKey::Back),
+            Key::ArrowRight if m.alt && !m.command => Some(HistoryKey::Forward),
+            Key::OpenBracket if m.mac_cmd && !m.alt => Some(HistoryKey::Back),
+            Key::CloseBracket if m.mac_cmd && !m.alt => Some(HistoryKey::Forward),
+            _ => None,
+        }
+    })
+}
+
 /// Whether something is in front of the player: the palette, a menu or dialog, or the
 /// backup-stream prompt (counted from its first frame, before egui has its modal layer).
 pub(super) fn player_covered(palette_open: bool, modal_open: bool, backup_prompt_open: bool) -> bool {
@@ -1239,6 +1285,24 @@ mod bare_key_tests {
 
     fn bare(key: Key) -> Event {
         press(key, Modifiers::NONE)
+    }
+
+    #[test]
+    fn history_shortcuts_belong_to_editors_and_modals_first() {
+        for (key, modifiers, direction) in [
+            (Key::ArrowLeft, Modifiers::ALT, HistoryKey::Back),
+            (Key::ArrowRight, Modifiers::ALT, HistoryKey::Forward),
+            (Key::OpenBracket, Modifiers::MAC_CMD, HistoryKey::Back),
+            (Key::CloseBracket, Modifiers::MAC_CMD, HistoryKey::Forward),
+        ] {
+            assert_eq!(history_key(&[press(key, modifiers)], false), Some(direction));
+            assert_eq!(history_key(&[press(key, modifiers)], true), None);
+            assert_eq!(history_key(&[press(key, modifiers | Modifiers::SHIFT)], false), None);
+            assert_eq!(history_key(&[press(key, Modifiers::CTRL)], false), None);
+            assert_eq!(history_key(&[bare(key)], false), None);
+            let held = Event::Key { key, physical_key: None, pressed: true, repeat: true, modifiers };
+            assert_eq!(history_key(&[held], false), None);
+        }
     }
 
     #[test]

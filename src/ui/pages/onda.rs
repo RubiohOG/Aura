@@ -247,6 +247,23 @@ pub(super) fn compact_action(ui: &mut Ui, label: &str, glyph: char, compact: boo
     }
 }
 
+pub(super) fn portrait(ui: &Ui, r: Rect, card: &Card, accent: Color32) {
+    // A square portrait stretched across the entire banner crops out the eyes.
+    let tone = theme::lerp_color(super::super::rubioh::BASE, accent, 0.22);
+    ui.painter().rect_filled(r, RADIUS, tone);
+    let tile = r.with_min_x(r.right() - (r.width() * 0.64).min(r.height() * 1.65));
+    if card.thumbs.is_empty() {
+        let center = tile.right_center() - vec2(r.height() * 0.5, 0.0);
+        widgets::artist_initials(ui, Rect::from_center_size(center, egui::Vec2::splat(r.height() * 0.75)), &card.title);
+    } else {
+        widgets::banner(ui, &card.thumbs, tile, RADIUS, 0.30, Color32::WHITE);
+    }
+    let ramp = shell::ramp_texture(ui.ctx());
+    let uv = Rect::from_min_max(pos2(0.16, 0.75), pos2(1.0, 0.75));
+    ui.painter().add(egui::epaint::RectShape::filled(tile, RADIUS, tone).with_texture(ramp.id(), uv));
+    outline(ui, r, RADIUS);
+}
+
 fn feature(ui: &mut Ui, card: &Card, label: &str, width: f32, title_size: f32, accent: Color32, acts: &mut Vec<Action>) {
     let short = short_window(ui);
     let (r, resp) = ui.allocate_exact_size(vec2(width, if short { 125.0 } else { 198.0 }), Sense::click());
@@ -256,20 +273,7 @@ fn feature(ui: &mut Ui, card: &Card, label: &str, width: f32, title_size: f32, a
     let resp = widgets::named(resp, &card.title).on_hover_cursor(egui::CursorIcon::PointingHand);
     let artist = matches!(card.target, crate::model::Target::Artist(_));
     if artist {
-        // A square portrait stretched across the entire banner crops out the eyes.
-        let tone = theme::lerp_color(super::super::rubioh::BASE, accent, 0.22);
-        ui.painter().rect_filled(r, RADIUS, tone);
-        let tile = r.with_min_x(r.right() - (width * 0.64).min(r.height() * 1.65));
-        if card.thumbs.is_empty() {
-            let center = tile.right_center() - vec2(r.height() * 0.5, 0.0);
-            widgets::artist_initials(ui, Rect::from_center_size(center, egui::Vec2::splat(r.height() * 0.75)), &card.title);
-        } else {
-            widgets::banner(ui, &card.thumbs, tile, RADIUS, 0.30, Color32::WHITE);
-        }
-        let ramp = shell::ramp_texture(ui.ctx());
-        let uv = Rect::from_min_max(pos2(0.16, 0.75), pos2(1.0, 0.75));
-        ui.painter().add(egui::epaint::RectShape::filled(tile, RADIUS, tone).with_texture(ramp.id(), uv));
-        outline(ui, r, RADIUS);
+        portrait(ui, r, card, accent);
     } else {
         photo(ui, r, &card.thumbs, accent, 0.35);
     }
@@ -294,13 +298,15 @@ fn feature(ui: &mut Ui, card: &Card, label: &str, width: f32, title_size: f32, a
     );
     widgets::galley_tipped(ui, pos2(x, start + 18.0), title, Color32::WHITE, &card.title);
     if !short {
-        widgets::text_at(
+        widgets::linked_text(
             ui,
             pos2(x, start + 73.0),
             if artist { tr!("nav-artist-preview") } else { &card.subtitle },
+            if artist { &[] } else { &card.links },
             theme::regular(14.0),
             Color32::from_gray(230),
             box_r.width(),
+            acts,
         );
     }
     padded(ui, box_r.with_min_y(box_r.bottom() - 42.0), |ui| {

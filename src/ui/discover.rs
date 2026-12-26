@@ -11,7 +11,6 @@ pub(super) mod explore;
 
 #[derive(Default)]
 pub(super) struct Discover {
-    pub more: bool,
     ticket: u64,
     releases_requested: Option<u64>,
     asked: Option<f64>,
@@ -32,10 +31,7 @@ impl Discover {
     }
 
     pub fn reset(&mut self) {
-        *self = Self {
-            more: self.more,
-            ..self.next()
-        };
+        *self = self.next();
     }
 
     pub fn invalidate(&mut self) {
@@ -385,7 +381,7 @@ fn refresh(app: &mut App, ui: &Ui, now: f64) {
             app.backend.request(Req::DiscoverHistory(d.ticket));
         }
     }
-    if app.page == Page::Home && d.releases_requested != Some(d.ticket) && (d.albums.is_empty() || !d.fallback) {
+    if app.page == Page::Discover && d.releases_requested != Some(d.ticket) && (d.albums.is_empty() || !d.fallback) {
         d.releases_requested = Some(d.ticket);
         app.backend.request(Req::DiscoverReleases(d.ticket));
     }
@@ -524,7 +520,7 @@ fn section(ui: &mut Ui, label: &str, link: Option<Page>, acts: &mut Vec<Action>)
     });
 }
 
-fn album(ui: &mut Ui, c: &Card, w: f32) -> bool {
+fn album(ui: &mut Ui, c: &Card, w: f32, acts: &mut Vec<Action>) -> bool {
     let (r, hit) = ui.allocate_exact_size(vec2(w, w + CAPTION), Sense::click());
     let hit = widgets::named(hit, &c.title).on_hover_cursor(egui::CursorIcon::PointingHand);
     if ui.is_rect_visible(r) {
@@ -545,40 +541,46 @@ fn album(ui: &mut Ui, c: &Card, w: f32) -> bool {
             w,
         );
         let artist = c.links.first().map_or(c.subtitle.as_str(), |a| &a.name);
-        widgets::text_at(
+        widgets::linked_text(
             ui,
             cover.left_bottom() + vec2(0.0, 24.0),
             artist,
+            c.links.first().map_or(&[], std::slice::from_ref),
             theme::regular(12.0),
             theme::text_dim(),
             w,
+            acts,
         );
         widgets::focus_ring(ui, &hit, r, 10.0);
     }
     hit.on_hover_text(&c.title).clicked()
 }
 
-pub(super) fn show(app: &mut App, ui: &mut Ui, now: f64) -> bool {
-    if app.discover.more {
-        if widgets::pill(ui, crate::tr!("rubioh-discover"), Some(icon::CHEVRON_LEFT), false).clicked() {
-            app.discover.more = false;
-            app.discover.invalidate();
-        }
-        return true;
-    }
-    update(app, ui, now);
+pub(super) fn header(ui: &mut Ui, actions: &mut Vec<Action>, discover: bool) {
+    let home = crate::tr!("settings-home");
+    let overview = crate::tr!("rubioh-discover");
+    let (title, label, arrow, destination) = if discover {
+        (overview, home, icon::CHEVRON_LEFT, Page::Home)
+    } else {
+        (home, overview, icon::CHEVRON_RIGHT, Page::Discover)
+    };
     ui.horizontal(|ui| {
-        ui.label(RichText::new(crate::tr!("rubioh-discover")).font(theme::bold(34.0)));
+        ui.label(RichText::new(title).font(theme::bold(34.0)));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if widgets::pill(ui, crate::tr!("rubioh-more"), Some(icon::CHEVRON_RIGHT), false).clicked() {
-                app.discover.more = true;
+            if widgets::pill(ui, label, Some(arrow), false).clicked() {
+                actions.push(Action::Go(destination));
             }
         });
     });
     ui.add_space(6.0);
+}
+
+pub(super) fn show(app: &mut App, ui: &mut Ui, now: f64) {
+    update(app, ui, now);
+    header(ui, &mut app.actions, true);
     let rows = pages::Rows::new(app, now);
     let Some(s) = app.discover.selection.as_ref() else {
-        return false;
+        return;
     };
     let base = &crate::preset::active().app.row_look;
     let layout = Layout::new(ui.available_width(), s.tracks.len(), s.albums.len(), s.artists.columns(), base.height);
@@ -631,7 +633,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, now: f64) -> bool {
             for row in s.albums.chunks(layout.columns) {
                 ui.horizontal(|ui| {
                     for card in row {
-                        if album(ui, card, layout.cover) {
+                        if album(ui, card, layout.cover, acts) {
                             acts.push(Action::Open(card.target.clone()));
                         }
                     }
@@ -705,10 +707,9 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, now: f64) -> bool {
         if app.load_failed || app.home_loading {
             pages::placeholder(app, ui, now, 2, 140.0);
         } else {
-            return true;
+            ui.label(RichText::new(crate::tr!("nav-empty")).color(theme::text_dim()));
         }
     }
-    false
 }
 
 #[cfg(test)]
@@ -809,6 +810,40 @@ mod tests {
         assert_eq!(ids(&pick(8).recommended), ["f", "g", "k", "l", "m"]);
         assert_eq!(ids(&pick(6).recommended), ["f", "g", "h", "i", "k"]);
         assert_eq!(ids(&pick(5).recommended), ["f", "g", "h", "i", "j"]);
+    }
+
+    #[test]
+    fn the_release_credit_opens_only_the_artist_and_the_cover_opens_only_the_record() {
+        let ctx = egui::Context::default();
+        let card = Card {
+            target: Target::Album("record".into()),
+            links: vec![Link { name: "Singer".into(), id: Some("UCtest".into()) }],
+            round: false,
+            ..artist("Record")
+        };
+        let render = |events| {
+            let mut out = Vec::new();
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(320.0, 300.0))),
+                events, ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| {
+                if album(ui, &card, 180.0, &mut out) {
+                    out.push(Action::Open(card.target.clone()));
+                }
+            }).textures_delta.clear();
+            out
+        };
+        render(vec![]);
+        for (y, expected) in [(210.0, Target::Artist("UCtest".into())), (90.0, card.target.clone())] {
+            let pos = egui::pos2(12.0, y);
+            let press = |pressed| egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            };
+            render(vec![egui::Event::PointerMoved(pos), press(true)]);
+            let out = render(vec![press(false)]);
+            assert!(matches!(out.as_slice(), [Action::Open(target)] if target == &expected));
+        }
     }
 
     #[test]

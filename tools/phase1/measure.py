@@ -35,7 +35,8 @@ def scenario(out, data, name, recommended=False):
         # artwork settle. Only public, signed-out routes are measured.
         script += f"3.5:k:q;4.5:visit:{name.removeprefix('page-')};"
     if name.startswith("discover"):
-        script += "3.5:c:56,162;"
+        # Older comparison builds show Discover directly from the Home button.
+        script += "3.5:c:56,162;4.0:visit:discover;"
     if name == "discover-wide":
         script += "4.5:k:q;5.5:r:1450,900;"
     if name == "closed":
@@ -83,7 +84,7 @@ def validate(name, log, recommended=False, frame=None):
     probe = shots.get("ready")
     if not probe or not probe["playing"] or probe["progress"] < 1:
         raise RuntimeError(f"Playback stalled for {name}")
-    expected = dict(mini=name in MINIS, home=name.startswith("discover"),
+    expected = dict(mini=name in MINIS, home=name == "page-home",
                     fullscreen=name.startswith("full"), adaptive=name != "discover-tint")
     if name in MINIS:
         # A completely off-screen pill can keep ticking without painting.
@@ -117,7 +118,8 @@ def validate(name, log, recommended=False, frame=None):
     if name.startswith("page-"):
         expected.update(route=name.removeprefix("page-"), panel="closed", failed=False, loading=False)
     if name.startswith("discover"):
-        expected["more_home"] = False
+        legacy = "window-probe missing route discover" in log
+        expected.update(route="home" if legacy else "discover", home=legacy, more_home=False)
     if name == "discover-wide":
         expected.update(panel="closed", width=1450, height=900)
     if frame is not None:

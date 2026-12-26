@@ -391,7 +391,7 @@ pub async fn search_cards(api: &Api, query: &str, filter: Filter, auth: bool) ->
 
 /// Where a search looks, as the tabs over music.youtube.com's results do: all of YouTube
 /// Music, or only the signed-in account's library or its uploads.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Hash)]
 pub enum Scope {
     #[default]
     Everywhere,

@@ -42,6 +42,53 @@ pub(super) fn visit(app: &mut App, route: &str) -> Option<()> {
         record,
         moods,
     } = serde_json::from_slice(&bytes).ok()?;
+    // Exercise the same response path as Home without depending on live feeds or
+    // sending test IDs to the service. Invalidate the launch request as well.
+    if matches!(route, "home" | "home-offline" | "home-reordered" | "home-late" | "home-more" | "home-partial" | "home-finish") {
+        use crate::backend::Resp;
+        use crate::model::{Shelf, ShelfKind};
+        use crate::ytm::HomePage;
+        let mut shelves: Vec<Shelf> = serde_json::from_slice(&std::fs::read(app.backend.data_dir().join("shelves.json")).ok()?).ok()?;
+        let mut load = app.home_load;
+        if matches!(route, "home" | "home-reordered" | "home-offline" | "home-partial") {
+            load = app.next_load();
+            app.home_load = load;
+            app.home_loading = true;
+            app.home_stale = true;
+        }
+        let videos = app.home_videos;
+        let page = |shelves| HomePage { chips: vec![], shelves, continuation: Some("partial".to_owned()), videos };
+        let reply = match route {
+            "home-offline" => Resp::Offline,
+            "home-late" => {
+                load = load.saturating_sub(1);
+                Resp::Home(page(Vec::new()))
+            }
+            "home-partial" => Resp::Home(page(shelves.drain(..1).collect())),
+            "home-finish" => Resp::HomeMore("partial".into(), page(shelves.split_off(1))),
+            "home-more" => Resp::HomeMore("partial".into(), page(vec![shelves.pop()?])),
+            "home-reordered" => {
+                if let ShelfKind::Cards(cards) = &mut shelves.get_mut(1)?.kind {
+                    cards.rotate_right(1);
+                }
+                shelves.pop();
+                Resp::Home(page(shelves))
+            }
+            _ => {
+                // Discard the launch feed's chips too, regardless of network timing.
+                app.home = None;
+                app.page = Page::Home;
+                app.page_changed = -1.0;
+                shelves.pop();
+                Resp::Home(page(shelves))
+            }
+        };
+        app.on_resp(Resp::HomeReply { load, reply: Box::new(reply) }, 0.0);
+        if route == "home-partial" {
+            app.home.as_mut()?.loading_more = Some(0.0);
+        }
+        return Some(());
+    }
     let lead = artists.first()?;
     let Target::Artist(id) = &lead.target else { return None };
     app.settings_open = false;
@@ -172,31 +219,40 @@ pub(super) fn visit(app: &mut App, route: &str) -> Option<()> {
             });
             Page::Explore
         }
-        "search" => {
+        "search" | "search-scopes" => {
             let query = lead.title.clone();
             app.search_text = query.clone();
             app.search_scope = (query.clone(), Scope::Everywhere);
-            app.search = Some(SearchResults {
+            app.search_artist = Some(crate::backend::SearchArtist {
+                id: id.clone(), banner, subscribers: Some(1_200_000), ..Default::default()
+            });
+            let results = |scope, count| SearchResults {
                 query: query.clone(),
-                scope: Scope::Everywhere,
+                scope,
                 top: Some(lead.clone()),
                 spelling: None,
-                tracks: songs,
+                tracks: songs.iter().take(count).cloned().collect(),
                 tracks_more: None,
                 tracks_more_loading: false,
                 videos: vec![],
                 videos_more: None,
                 videos_more_loading: false,
-                albums,
-                artists,
-                playlists,
+                albums: albums.iter().take(count).cloned().collect(),
+                artists: artists.iter().take(count).cloned().collect(),
+                playlists: playlists.iter().take(count).cloned().collect(),
                 all_artists: vec![],
                 all_albums: vec![],
                 all_playlists: vec![],
                 community: vec![],
                 podcasts: vec![],
                 episodes: vec![],
-            });
+            };
+            app.scoped.clear();
+            if route == "search-scopes" {
+                app.scoped = vec![results(Scope::Library, 6), results(Scope::Uploads, 2)];
+                app.suggestions = (query.clone(), vec![], vec![lead.clone(), albums.first()?.clone()]);
+            }
+            app.search = Some(results(Scope::Everywhere, usize::MAX));
             Page::Search(query)
         }
         "library" => Page::Library(LibTab::Playlists),

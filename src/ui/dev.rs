@@ -141,6 +141,7 @@ fn probe_page(app: &App, route: &str) -> Option<super::Page> {
     use super::Page;
     use crate::model::{ShelfKind, Target};
     match route {
+        "discover" if app.panels.enabled => Some(Page::Discover),
         "settings" => Some(Page::Settings),
         "jam" => Some(Page::Jam),
         "transfer" => Some(Page::Transfer),
@@ -165,6 +166,7 @@ fn probe_route(app: &App) -> &'static str {
     use super::Page;
     if app.settings_open {return "settings";}
     match app.page {
+        Page::Discover => "discover",
         Page::Settings => "settings",
         Page::Transfer => "transfer",
         Page::Jam => "jam",
@@ -181,7 +183,7 @@ fn probe_route(app: &App) -> &'static str {
 /// Dev hook: `YTM_SCRIPT="<secs>:<step>;…"` drives a test window that has no mouse or
 /// keyboard, with seconds from the first frame. Steps: `m:x,y` moves the pointer, `c:x,y` clicks,
 /// Window state uses minimize and restore. The signed-out probe also accepts visit:route.
-/// `d:x,y` and `u:x,y` press and let go there (a drag, with moves between), `md:x,y` and `mu:x,y` the same with the middle button, `r:w,h` resizes, `t:text` types, `k:esc` presses Esc (`k:f` F, `k:enter` Enter, `k:ArrowLeft` ←, and so on), `a:1` holds Alt down until `a:0`, `w:n` scrolls n lines (down), `f:n` flicks a touchpad n pixels (down) over 0.1 s, as Wayland sends it, `s:name` saves `<YTM_SCRIPT_DIR>/name.png`, `q` quits.
+/// `d:x,y` and `u:x,y` press and let go there (a drag, with moves between), `md:x,y` and `mu:x,y` the same with the middle button, `r:w,h` resizes, `t:text` types, `k:esc` presses Esc (`k:f` F, `k:enter` Enter, `k:ArrowLeft` ←, and so on), `a:1` holds Alt down until `a:0`, `w:n` scrolls n lines (down), `pad:x,y` sends a two-axis trackpad gesture, `f:n` flicks a touchpad n pixels (down) over 0.1 s, as Wayland sends it, `s:name` saves `<YTM_SCRIPT_DIR>/name.png`, `q` quits.
 pub(super) fn dev_script(app: &mut App, ctx: &egui::Context, raw: &mut egui::RawInput) {
     use std::sync::OnceLock;
     use std::time::Instant;
@@ -192,8 +194,10 @@ pub(super) fn dev_script(app: &mut App, ctx: &egui::Context, raw: &mut egui::Raw
         Minimize(bool),
         Text(&'static str),
         Key(egui::Key),
+        Command(egui::Key),
         Alt(bool),
         Wheel(f32),
+        Trackpad(egui::TouchPhase, egui::Vec2),
         Swipe(egui::TouchPhase, f32),
         Close,
         Visit(&'static str),
@@ -232,8 +236,15 @@ pub(super) fn dev_script(app: &mut App, ctx: &egui::Context, raw: &mut egui::Raw
                 ("restore", _) => steps.push((at, Step::Minimize(false))),
                 ("t", _) => steps.push((at, Step::Text(value))),
                 ("k", _) if let Some(key) = script_key(value) => steps.push((at, Step::Key(key))),
+                ("cmd", _) if let Some(key) = script_key(value) => steps.push((at, Step::Command(key))),
                 ("a", _) => steps.push((at, Step::Alt(value == "1"))),
                 ("w", _) if value.parse::<f32>().is_ok() => steps.push((at, Step::Wheel(value.parse().unwrap_or(0.0)))),
+                ("pad", Some(p)) => {
+                    let step = -p.to_vec2() / 6.0;
+                    steps.push((at, Step::Trackpad(egui::TouchPhase::Start, step)));
+                    steps.extend((1..6).map(|i| (at + 0.02 * f64::from(i), Step::Trackpad(egui::TouchPhase::Move, step))));
+                    steps.push((at + 0.13, Step::Trackpad(egui::TouchPhase::End, egui::Vec2::ZERO)));
+                }
                 ("f", _) if value.parse::<f32>().is_ok() => {
                     // 6 moves 20 ms apart, then the fingers lift (Wayland's axis stop).
                     let n: f32 = value.parse().unwrap_or(0.0);
@@ -266,10 +277,21 @@ pub(super) fn dev_script(app: &mut App, ctx: &egui::Context, raw: &mut egui::Raw
             Step::Text(text) => raw.events.push(egui::Event::Text((*text).to_owned())),
             // Positive scrolls down, in lines.
             Step::Wheel(n) => raw.events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: egui::vec2(0.0, -*n), phase: egui::TouchPhase::Move, modifiers: egui::Modifiers::NONE, source: egui::MouseWheelSource::Wheel }),
+            Step::Trackpad(phase, delta) => raw.events.push(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point, delta: *delta, phase: *phase,
+                modifiers: egui::Modifiers::NONE, source: egui::MouseWheelSource::Trackpad,
+            }),
             Step::Swipe(phase, n) => raw.events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -*n), phase: *phase, modifiers: egui::Modifiers::NONE, source: egui::MouseWheelSource::Unknown }),
-            Step::Key(key) => {
+            Step::Key(key) | Step::Command(key) => {
+                let modifiers = if matches!(step, Step::Command(_)) {
+                    egui::Modifiers { mac_cmd: true, command: true, ..Default::default() }
+                } else if ALT.load(Ordering::Relaxed) {
+                    egui::Modifiers::ALT
+                } else {
+                    egui::Modifiers::NONE
+                };
                 for pressed in [true, false] {
-                    raw.events.push(egui::Event::Key { key: *key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE });
+                    raw.events.push(egui::Event::Key { key: *key, physical_key: None, pressed, repeat: false, modifiers });
                 }
             }
             Step::Alt(down) => {
@@ -348,6 +370,25 @@ pub(super) fn dev_script(app: &mut App, ctx: &egui::Context, raw: &mut egui::Raw
                         "height": ctx.content_rect().height()
                     });
                     state["account_unavailable"] = app.backend.account_unavailable().into();
+                    state["can_back"] = app.can_nav_back().into();
+                    state["can_forward"] = app.can_nav_forward().into();
+                    state["section"] = app.search_all_shown().map(|section| format!("{section:?}")).into();
+                    if let super::Page::Search(q) = &app.page {
+                        state["scope"] = format!("{:?}", app.scope_for(q)).into();
+                    }
+                    state["moved_columns"] = app.navigation.moved_columns().into();
+                    state["home_shelves"] = app.home.as_ref().map(|h| h.shelves.len()).into();
+                    state["home_filtered"] = app.navigation.home_filter().is_some().into();
+                    state["home_chip"] = app.home.as_ref().and_then(|h| h.chips.iter().position(|c| c.selected)).into();
+                    state["grid_index"] = app.navigation.anchor_index().into();
+                    state["filtered"] = app.find.searching(&app.page).into();
+                    state["draft"] = match &app.page {
+                        super::Page::Search(q) => app.search_text != *q,
+                        _ => !app.search_text.is_empty(),
+                    }.into();
+                    state["search_focus"] = app.search_focused.into();
+                    state["suggesting"] = (app.search_focused && super::shell::suggesting_any(app)).into();
+                    state["settings_filtered"] = (!app.settings_query.is_empty()).into();
                     log::info!("window-probe {state}");
                 }
                 if !save {
@@ -366,6 +407,11 @@ pub(super) fn dev_script(app: &mut App, ctx: &egui::Context, raw: &mut egui::Raw
         }
     }
     NEXT.store(next, Ordering::Relaxed);
+    // Exercise text editing in a disposable, off-screen window without taking macOS focus.
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    if dev_var("YTM_TEST_FOCUS") == Some("1") && crate::vault::simulate_locked() {
+        raw.focused = true;
+    }
     // Held, as a real Alt is: in the focused window.
     if ALT.load(Ordering::Relaxed) {
         raw.focused = true;

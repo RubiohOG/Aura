@@ -11,6 +11,7 @@ use crate::link::{self, Link};
 use crate::model::{Card, Target};
 use crate::shader::Params;
 use crate::theme::{self, icon};
+use crate::ytm::Scope;
 
 // ------------------------------------------------------------------ background
 
@@ -687,10 +688,14 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
             ui.multiply_opacity(a);
         }
         let (r, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
-        // The default mark, whichever app icon is picked; on whole pixels, so it stays sharp.
+        // Keep the mark on whole pixels at either backing scale.
         let ppp = ui.ctx().pixels_per_point();
         let mark = Rect::from_min_size(r.min.round_to_pixels(ppp), r.size().round_to_pixels(ppp));
-        super::pages::icon_at(ui, crate::appicon::get(crate::appicon::CLASSIC), mark);
+        if cfg!(target_os = "macos") && app.panels.enabled {
+            super::brand::paint(app, ui, mark);
+        } else {
+            super::pages::icon_at(ui, crate::appicon::get(crate::appicon::CLASSIC), mark);
+        }
         if cfg!(target_os = "macos") {
             ui.multiply_opacity(a);
         }
@@ -794,11 +799,12 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
             *go_to = Some(page);
         }
     };
-    nav(ui, icon::HOUSE, if app.panels.enabled { crate::tr!("rubioh-discover") } else { crate::tr!("settings-home") }, Page::Home, p == Page::Home, &mut go_to);
+    nav(ui, icon::HOUSE, crate::tr!("settings-home"), Page::Home, matches!(p, Page::Home | Page::Discover), &mut go_to);
     nav(ui, icon::COMPASS, crate::tr!("nav-explore"), Page::Explore, matches!(p, Page::Explore | Page::NewReleases | Page::Mood(_)), &mut go_to);
     let shortcuts = app.panels.enabled && ui.available_height() > 6.0 * (nav_h + 6.0) + 145.0;
     let tabs = [(icon::HEART, LibTab::Songs), (icon::DISC_3, LibTab::Albums), (icon::USER, LibTab::Artists), (icon::DOWNLOAD, LibTab::Downloads)];
-    let library = matches!(p, Page::Library(tab) if !shortcuts || !tabs.iter().any(|(_, t)| *t == tab));
+    let library = matches!(p, Page::Library(tab) if !shortcuts || !tabs.iter().any(|(_, t)| *t == tab))
+        || (!shortcuts && matches!(p, Page::Album(_) | Page::Artist(_)));
     nav(ui, icon::LIBRARY, crate::tr!("nav-library"), Page::Library(LibTab::Playlists), library, &mut go_to);
     if shortcuts {
         for (glyph, tab) in tabs {
@@ -1360,11 +1366,16 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) -> Rect {
         }
         #[cfg(target_os = "macos")]
         ui.add_space((36.0 + ui.spacing().item_spacing.x) * sidebar_collapse(app, ui.ctx()));
-        let back = icon_button(ui, icon::CHEVRON_LEFT, 20.0, crate::tr!("nav-back"), false);
+        let back = ui.add_enabled_ui(app.can_nav_back(), |ui| {
+            icon_button(ui, icon::CHEVRON_LEFT, 20.0, crate::tr!("nav-back"), false)
+        }).inner;
         if back.clicked() {
             app.nav_back(ui.ctx());
         }
-        if icon_button(ui, icon::CHEVRON_RIGHT, 20.0, crate::tr!("nav-forward"), false).clicked() {
+        let forward = ui.add_enabled_ui(app.can_nav_forward(), |ui| {
+            icon_button(ui, icon::CHEVRON_RIGHT, 20.0, crate::tr!("nav-forward"), false)
+        }).inner;
+        if forward.clicked() {
             app.nav_forward();
         }
         if refresh_button(ui).clicked() {
@@ -1500,7 +1511,7 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) -> Rect {
         // Up and Down walk the suggestions (past either end back to what was typed). Taken
         // before the box sees them, where they'd move the caret. Only bare arrows (Shift
         // selects text), and only suggestions for what's typed now, not ones still being replaced.
-        let fresh = app.suggestions.0 == app.search_text.trim();
+        let fresh = !app.suggest_dismissed && app.suggestions.0 == app.search_text.trim();
         let n = if fresh { app.suggestions.1.len() + app.suggestions.2.len() } else { 0 };
         if app.search_focused && n > 0 && ui.input(|i| i.modifiers.is_none()) {
             ui.input_mut(|i| {
@@ -1524,7 +1535,10 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) -> Rect {
         if app.search_focused && ui.input(|i| link::pasted(&i.events).is_some()) {
             app.search_text.clear();
         }
-        let hint = if app.show_podcasts { crate::tr!("nav-search-podcasts") } else { crate::tr!("nav-search-music") };
+        let scoped_hint = search_scope_name(app.input_scope()).map(|scope| crate::tr!("nav-search-within", scope = scope));
+        let hint = scoped_hint.as_deref().unwrap_or_else(|| {
+            if app.show_podcasts { crate::tr!("nav-search-podcasts") } else { crate::tr!("nav-search-music") }
+        });
         let edit = ui.put(
             inner,
             egui::TextEdit::singleline(&mut app.search_text)
@@ -1539,7 +1553,10 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) -> Rect {
             edit.request_focus();
         }
         app.search_focused = edit.has_focus();
-        if edit.gained_focus() && app.search_text.trim().is_empty() && app.logged_in {
+        if edit.gained_focus() && !app.suggest_dismissed
+            && (app.search_text.trim().is_empty() && app.logged_in
+                || app.panels.enabled && !app.search_text.trim().is_empty() && !app.forget_held && app.suggestions.0 != app.search_text.trim())
+        {
             app.suggest_due = Some(ui.input(|i| i.time));
         }
         // Recognize song, at the box's end: in the accent while it listens, and a click stops it.
@@ -1566,6 +1583,7 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) -> Rect {
             icon_at(ui, x.center(), icon::X, 16.0, theme::lerp_color(theme::text_dim(), theme::text(), h));
             if resp.clicked() {
                 app.search_text.clear();
+                app.suggest_dismissed = false;
                 app.suggestions = Default::default();
                 app.suggest_sel = None;
                 app.suggest_due = Some(ui.input(|i| i.time));
@@ -1576,17 +1594,19 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) -> Rect {
             edit.request_focus();
         }
         if edit.changed() {
+            app.suggest_dismissed = false;
             app.suggest_sel = None;
             let now = ui.input(|i| i.time);
             app.suggest_due = Some(now + 0.22);
-            if app.search_text.trim().is_empty() {
+            if app.search_text.trim().is_empty() || app.panels.enabled && app.suggestions.0 != app.search_text.trim() {
                 app.suggestions = Default::default();
             }
         }
         if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             let sel = app.suggest_sel.filter(|_| fresh);
-            let hit = sel.and_then(|s| s.checked_sub(app.suggestions.1.len())).and_then(|h| app.suggestions.2.get(h)).map(|c| c.target.clone());
-            let picked = sel.and_then(|s| app.suggestions.1.get(s)).map(|s| s.text.clone());
+            let (terms, hits) = suggestion_offsets(app.panels.enabled, app.suggestions.1.len(), app.suggestions.2.len());
+            let hit = sel.and_then(|s| s.checked_sub(hits)).and_then(|h| app.suggestions.2.get(h)).map(|c| c.target.clone());
+            let picked = sel.and_then(|s| s.checked_sub(terms)).and_then(|i| app.suggestions.1.get(i)).map(|s| s.text.clone());
             let q = picked.unwrap_or_else(|| app.search_text.trim().to_owned());
             if let Some(target) = hit {
                 app.suggestions = Default::default();
@@ -1596,9 +1616,10 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) -> Rect {
                 let shift = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. } if modifiers.shift)));
                 app.actions.push(Action::OpenLink(link, shift));
             } else if !q.is_empty() {
-                app.suggestions = Default::default();
-                app.actions.push(Action::Go(Page::Search(q)));
+                submit_query(app, q, app.input_scope());
             }
+        } else if app.suggest_dismissed && !app.search_focused {
+            app.reset_search();
         }
 
         trailing_buttons(app, ui);
@@ -1645,6 +1666,9 @@ pub fn suggestions(app: &mut App, ctx: &egui::Context) {
     let t = theme::anim_bool(ctx, "suggest-open", show, 0.15);
     if t <= 0.0 {
         app.search_menu = false;
+        if !app.search_focused && !app.search_refocus {
+            app.search_draft_scope = None;
+        }
         return;
     }
     let sl = &app.look().app.search_look;
@@ -1688,6 +1712,13 @@ pub fn suggestions(app: &mut App, ctx: &egui::Context) {
                     // No taller than the room under the box: kept inside the window, a taller
                     // list would be pushed up over the box, hiding what's typed. The rest scrolls.
                     let room = (ctx.content_rect().bottom() - rect.bottom() - gap - 20.0).max(80.0);
+                    let cristal = app.panels.enabled && link::parse(&app.search_text).is_none();
+                    let scopes = cristal && app.search_sources();
+                    let submit = cristal && !app.search_text.trim().is_empty();
+                    let list_room = if cristal {
+                        let footer = if scopes { 58.0 } else { 0.0 } + if submit { 56.0 } else { 0.0 };
+                        (room - footer).clamp(36.0, 272.0)
+                    } else { room };
                     // The area is only as tall as last frame (at first egui's default 400): let it grow.
                     ui.set_max_height(room);
                     // The row picked with the arrow keys scrolls into view, once each time it
@@ -1702,14 +1733,26 @@ pub fn suggestions(app: &mut App, ctx: &egui::Context) {
                     // Until a suggested row's menu shows it's open.
                     app.search_menu = false;
                     // Each query's list starts at its top.
-                    egui::ScrollArea::vertical().id_salt(("suggestions", app.search_text.trim())).max_height(room).auto_shrink([false, true]).show(ui, |ui| {
+                    egui::ScrollArea::vertical().id_salt(("suggestions", app.search_text.trim())).max_height(list_room).auto_shrink([false, true]).show(ui, |ui| {
                         if let Some(link) = link::parse(&app.search_text) {
                             link_row(ui, app, link);
                             return;
                         }
                         let now = ui.input(|i| i.time);
+                        if app.panels.enabled && (!app.suggestions.1.is_empty() || !app.suggestions.2.is_empty()) {
+                            let title = if app.search_text.trim().is_empty() { crate::tr!("nav-search-recent") } else { crate::tr!("nav-search-suggestions") };
+                            ui.horizontal(|ui| {
+                                ui.add_space(6.0);
+                                ui.label(egui::RichText::new(title).font(theme::semibold(13.0)).color(theme::text_dim()));
+                            });
+                        }
+                        let (terms, _) = suggestion_offsets(cristal, app.suggestions.1.len(), app.suggestions.2.len());
+                        if cristal {
+                            suggested_hits(ui, app, follow);
+                        }
                         let mut picked = false;
                         for (i, s) in app.suggestions.1.clone().into_iter().enumerate() {
+                            let i = terms + i;
                             let term = s.text;
                             // The removed one folds away, and the rows below slide up into its place.
                             if let Some((_, at)) = app.forgetting.as_ref().filter(|(t, _)| s.forget.as_deref() == Some(t.as_str())) {
@@ -1769,14 +1812,12 @@ pub fn suggestions(app: &mut App, ctx: &egui::Context) {
                                 }
                             }
                             if pick(&resp) {
-                                app.suggestions = Default::default();
-                                app.search_focused = false;
-                                app.actions.push(Action::Go(Page::Search(term)));
+                                submit_query(app, term, app.input_scope());
                                 picked = true;
                                 break;
                             }
                         }
-                        if !picked {
+                        if !picked && !cristal {
                             suggested_hits(ui, app, follow);
                         }
                         if let Some((t, _)) = app.forgetting.take_if(|(_, at)| now - *at >= theme::secs(0.18)) {
@@ -1786,6 +1827,12 @@ pub fn suggestions(app: &mut App, ctx: &egui::Context) {
                             app.suggest_sel = None;
                         }
                     });
+                    if submit && show {
+                        search_submit_row(app, ui);
+                    }
+                    if scopes && show {
+                        search_destinations(app, ui);
+                    }
                     // A press on the list that picked nothing (its scroll bar, say) isn't one
                     // outside the box either.
                     let last = ctx.memory(|m| m.area_rect(egui::Id::unique("suggestions")));
@@ -1798,8 +1845,105 @@ pub fn suggestions(app: &mut App, ctx: &egui::Context) {
 }
 
 /// Whether the dropdown has anything to show.
-fn suggesting_any(app: &App) -> bool {
-    !app.suggestions.1.is_empty() || !app.suggestions.2.is_empty() || link::parse(&app.search_text).is_some()
+pub(super) fn suggesting_any(app: &App) -> bool {
+    !app.suggest_dismissed && (app.panels.enabled && (app.search_sources() || !app.search_text.trim().is_empty())
+        || !app.suggestions.1.is_empty() || !app.suggestions.2.is_empty() || link::parse(&app.search_text).is_some())
+}
+
+fn submit_query(app: &mut App, q: String, scope: Scope) {
+    app.suggestions = Default::default();
+    app.search_focused = false;
+    app.search_refocus = false;
+    app.forget_held = false;
+    app.suggest_due = None;
+    app.suggest_sel = None;
+    app.actions.push(if app.panels.enabled { Action::SearchIn(q, scope) } else { Action::Go(Page::Search(q)) });
+}
+
+// Keyboard selection follows the same order as the visible rows.
+fn suggestion_offsets(cards_first: bool, terms: usize, hits: usize) -> (usize, usize) {
+    if cards_first { (hits, 0) } else { (0, terms) }
+}
+
+#[test]
+fn keyboard_order_matches_the_visible_suggestions() {
+    for (cards_first, term_count, hit_count) in [(true, 6, 4), (false, 6, 4), (true, 5, 0), (true, 0, 3)] {
+        let (terms, hits) = suggestion_offsets(cards_first, term_count, hit_count);
+        for i in 0..term_count + hit_count {
+            let term = (terms..terms + term_count).contains(&i);
+            let hit = (hits..hits + hit_count).contains(&i);
+            assert_ne!(term, hit);
+            assert_eq!(hit, if cards_first { i < hit_count } else { i >= term_count });
+        }
+    }
+}
+
+fn search_scope_name(scope: Scope) -> Option<&'static str> {
+    match scope {
+        Scope::Everywhere => None,
+        Scope::Library => Some(crate::tr!("nav-library")),
+        Scope::Uploads => Some(crate::tr!("nav-uploads")),
+    }
+}
+
+fn search_submit_row(app: &mut App, ui: &mut Ui) {
+    let q = app.search_text.trim();
+    let label = match search_scope_name(app.input_scope()) {
+        Some(scope) => crate::tr!("nav-search-submit-in", query = q, scope = scope),
+        None => crate::tr!("nav-search-submit", query = q),
+    };
+    ui.separator();
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 37.0), Sense::click());
+    let resp = named(resp, &label).on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.hovered() {
+        ui.painter().rect_filled(r, 10.0, theme::glass(0.08));
+    }
+    icon_at(ui, r.left_center() + vec2(20.0, 0.0), icon::SEARCH, 16.0, theme::text_dim());
+    text_at(ui, r.left_center() + vec2(42.0, -9.0), &label, theme::semibold(14.0), theme::text(), r.width() - 78.0);
+    icon_at(ui, r.right_center() - vec2(16.0, 0.0), icon::CHEVRON_RIGHT, 15.0, theme::text_dim());
+    if pick(&resp) {
+        submit_query(app, q.to_owned(), app.input_scope());
+    }
+}
+
+/// Keep both destinations reachable even when the suggestions themselves scroll.
+fn search_destinations(app: &mut App, ui: &mut Ui) {
+    let active = app.input_scope();
+    ui.separator();
+    ui.horizontal_wrapped(|ui| {
+        let label = crate::tr!("nav-search-in");
+        let targets = [
+            (Scope::Everywhere, crate::tr!("nav-search-service"), icon::MUSIC),
+            (Scope::Library, crate::tr!("nav-library"), icon::LIBRARY),
+            (Scope::Uploads, crate::tr!("nav-uploads"), icon::UPLOAD),
+        ];
+        let gap = ui.spacing().item_spacing.x;
+        let width: f32 = targets.iter().filter(|(s, ..)| *s != active)
+            .map(|(_, text, glyph)| widgets::pill_width(ui, text, Some(*glyph)) + gap).sum();
+        if ui.available_width() > width + 82.0 {
+            ui.add_space(6.0);
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_size_before_wrap().x - width - gap - 1.0, 38.0), Sense::hover());
+            ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, label, theme::regular(13.0), theme::text_dim());
+        }
+        ui.add_space((ui.available_size_before_wrap().x - width).max(0.0));
+        for (scope, text, glyph) in targets {
+            if scope == active || !ui.push_id(scope, |ui| pick(&widgets::pill(ui, text, Some(glyph), false))).inner {
+                continue;
+            }
+            let q = app.search_text.trim().to_owned();
+            if q.is_empty() {
+                app.search_draft_scope = Some(scope);
+                app.suggest_round += 1;
+                app.suggestions = Default::default();
+                app.suggest_sel = None;
+                app.search_refocus = true;
+                app.suggest_due = Some(ui.input(|i| i.time));
+            } else {
+                submit_query(app, q, scope);
+            }
+            break;
+        }
+    });
 }
 
 /// In place of suggestions, what Enter does with a link in the search box.
@@ -1868,7 +2012,7 @@ fn hit_row(ui: &mut Ui, item_radius: f32, c: &Card, line: &str, lit: bool) -> eg
     resp
 }
 
-/// Under the search terms, the songs, videos, artists and albums the typed words most
+/// The songs, videos, artists and albums the typed words most
 /// likely mean, with their art: a song or video plays, an artist or album opens. A right-click
 /// opens the menu its card has.
 fn suggested_hits(ui: &mut Ui, app: &mut App, follow: Option<usize>) {
@@ -1878,7 +2022,7 @@ fn suggested_hits(ui: &mut Ui, app: &mut App, follow: Option<usize>) {
     }
     let sl = &app.look().app.search_look;
     let item_radius = sl.item_radius;
-    let first = app.suggestions.1.len();
+    let (_, first) = suggestion_offsets(app.panels.enabled, app.suggestions.1.len(), hits.len());
     if first > 0 {
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 9.0), Sense::hover());
         ui.painter().hline(r.x_range().shrink(12.0), r.center().y, egui::Stroke::new(1.0, theme::glass(0.08)));
@@ -2277,24 +2421,17 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     let above = look.chrome.progress_at == crate::preset::ProgressAt::AboveTransport;
     // Over the transport, as wide as a third of the bar.
     let track_rect = if above { Rect::from_center_size(pos2(full.center().x + look.chrome.transport_shift + look.chrome.transport_shift_frac * full.width(), track_rect.center().y), vec2(look.chrome.progress_width_frac.map_or((full.width() * 0.34).clamp(220.0, 520.0), |f| (full.width() * f).max(160.0)), track_rect.height())) } else { track_rect };
-    // Leave room for the longer time labels on hour-long recordings.
-    let inline = (chrome.bar_experiment.is_some() && total > 0.0 && total < 3599.5 && !app.tempo_on)
-        .then(|| super::glass_bar::inline(full)).flatten();
-    let track_rect = inline.map_or(track_rect, |(_, seek)| seek);
+    // The glass timeline stays on the rim at every width, including with tempo controls.
+    let rim = chrome.bar_experiment.is_some();
     let time_over = above && look.chrome.time_at == crate::preset::TimeAt::AboveProgress;
-    let edge_y = if inline.is_some() { full.center().y - progress_px * 0.5 } else if time_over { track_rect.top() + 24.0 } else if above { track_rect.top() + 7.0 } else if at_bottom { track_rect.bottom() - progress_px } else { track_rect.top() };
+    let edge_y = if time_over { track_rect.top() + 24.0 } else if above { track_rect.top() + 7.0 } else if at_bottom { track_rect.bottom() - progress_px } else { track_rect.top() };
     // The bar's clip would cut a target centred on a line along its edge: those grow inward.
-    let bar_hit = if inline.is_some() {
-        // The entire inline thumb is within the bar. Include both end caps
-        // in the track's hit area instead of creating another floating layer.
-        let line = Rect::from_min_size(pos2(track_rect.left(), edge_y - 6.0), vec2(track_rect.width(), 14.0));
-        line.expand2(vec2(chrome.progress_thumb_px, 0.0))
-    } else if above {
+    let bar_hit = if above {
         Rect::from_min_size(pos2(track_rect.left(), edge_y - 6.0), vec2(track_rect.width(), 14.0))
     } else if at_bottom {
         Rect::from_min_max(pos2(track_rect.left(), full.bottom() - 14.0), pos2(track_rect.right(), full.bottom()))
     } else {
-        Rect::from_min_size(pos2(track_rect.left(), edge_y), vec2(track_rect.width(), 14.0))
+        Rect::from_min_size(pos2(track_rect.left(), edge_y), vec2(track_rect.width(), if rim { 12.0 } else { 14.0 }))
     };
     let resp = ui.interact(bar_hit, ui.scope_id().with("progress"), Sense::click_and_drag());
     let resp = if total > 0.0 { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
@@ -2306,8 +2443,8 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     // narrow window's queue floats over it.
     let knob_at = pos2(track_rect.left() + track_rect.width() * if total > 0.0 { pos / total } else { 0.0 }, edge_y + progress_px / 2.0);
     let knob_rect = Rect::from_center_size(knob_at, chrome.progress_thumb_pill.map_or(Vec2::splat(2.0 * chrome.progress_thumb_px), |[w, h]| vec2(w, h)));
-    let always = progress_thumb && (inline.is_some() || app.seek_knob_always) && total > 0.0 && !app.queue_float.is_some_and(|q| q.intersects(knob_rect));
-    let knob_resp = (always && inline.is_none()).then(|| {
+    let always = progress_thumb && app.seek_knob_always && total > 0.0 && !app.queue_float.is_some_and(|q| q.intersects(knob_rect));
+    let knob_resp = always.then(|| {
         let knob = egui::Area::new(ui.scope_id().with("seek-knob-hit")).order(egui::Order::Middle).constrain(false).fixed_pos(knob_rect.min).show(ui.ctx(), |ui| ui.allocate_rect(knob_rect, Sense::click_and_drag()));
         ui.ctx().move_to_top(knob.response.layer_id);
         knob.inner.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -2319,11 +2456,13 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     // YouTube's "Most replayed" graph, risen over a line along the top edge with Alt held over
     // the bar. Shown, it's part of the strip above the line: pointed at, it stays up, and a
     // click on it seeks there.
-    let heat = (inline.is_none() && !above && !at_bottom && total > 0.0).then(|| app.heatmap(total).cloned()).flatten();
+    let top = !above && !at_bottom && total > 0.0;
+    let heat = top.then(|| app.heatmap(total).cloned()).flatten();
     let heat_id = ui.scope_id().with("heat-shown");
     let heat_was = if heat.is_some() { ui.ctx().data(|d| d.get_temp::<f32>(heat_id)).unwrap_or(0.0) } else { 0.0 };
-    let lip = Rect::from_min_max(pos2(track_rect.left(), edge_y - SEEK_LIP.max(HEAT_H * heat_was)), pos2(track_rect.right(), edge_y));
-    let lip_resp = (inline.is_none() && !above && !at_bottom && total > 0.0).then(|| {
+    let lip_height = if rim { 12.0 } else { SEEK_LIP };
+    let lip = Rect::from_min_max(pos2(track_rect.left(), edge_y - lip_height.max(HEAT_H * heat_was)), pos2(track_rect.right(), edge_y));
+    let lip_resp = top.then(|| {
         let area = egui::Area::new(ui.scope_id().with("seek-lip-hit")).order(egui::Order::Middle).constrain(false).fixed_pos(lip.min).show(ui.ctx(), |ui| ui.allocate_rect(lip, Sense::click_and_drag()));
         // Kept above what can be over the page there, or it would take the press: now playing
         // (the bar has a layer of its own over it then, kept above the sheet), or the narrow
@@ -2356,7 +2495,15 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
         app.seek_wheel.hover(l);
         super::ab_loop::loop_menu(app, ui, l, track_rect, total, pos);
     }
-    let h = theme::anim_bool(ui.ctx(), "progress-h", pointed.iter().flatten().any(|r| r.hovered()) || any(egui::Response::dragged), 0.15);
+    let dragging = any(|r| r.dragged_by(egui::PointerButton::Primary));
+    let interaction = at(egui::Response::interact_pointer_pos);
+    let hover = pointed.iter().flatten().find_map(|r| r.hover_pos());
+    // Capture continues outside the target during a drag. Use this frame's pointer
+    // for both the fill and the preview, without seeking until release.
+    let preview = if rim && dragging { interaction } else { hover };
+    let seconds = |p: Pos2| egui::remap_clamp(p.x, track_rect.x_range(), 0.0..=total);
+    let pos = if rim && dragging { interaction.map_or(pos, seconds) } else { pos };
+    let h = theme::anim_bool(ui.ctx(), "progress-h", hover.is_some() || any(egui::Response::dragged), 0.15);
     // Alt over the bar brings it up; then pointing anywhere in it or the bar keeps it, Alt
     // let go or not.
     let open_id = ui.scope_id().with("heat-open");
@@ -2368,14 +2515,21 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     ui.ctx().data_mut(|d| d.insert_temp(open_id, open));
     let heat_shown = if heat.is_some() { theme::anim_bool(ui.ctx(), "heat-shown", open, 0.2) } else { 0.0 };
     ui.ctx().data_mut(|d| d.insert_temp(heat_id, heat_shown));
-    let thick = progress_px + if progress_thumb { 2.0 * h } else { 0.0 };
+    let thick = match (rim, dragging, progress_thumb) {
+        (true, true, _) => progress_px + 0.5,
+        (false, _, true) => progress_px + 2.0 * h,
+        _ => progress_px,
+    };
     // Along the bottom edge it thickens upward, staying inside the bar.
     let line_y = if at_bottom { edge_y - (thick - progress_px) } else { edge_y };
     let line = Rect::from_min_size(pos2(track_rect.left(), line_y), vec2(track_rect.width(), thick));
-    ui.painter().rect_filled(line, progress_r, theme::glass(chrome.progress_track));
+    ui.painter().rect_filled(line, progress_r, theme::glass(chrome.progress_track + if rim { 0.12 * h } else { 0.0 }));
     let frac = if total > 0.0 { pos / total } else { 0.0 };
     let filled = Rect::from_min_size(line.min, vec2(line.width() * frac, thick));
-    if chrome.progress_gradient.len() >= 2 {
+    let rim_accent = rim.then(|| super::glass_bar::progress_accent(app));
+    if let Some(accent) = rim_accent {
+        super::glass_bar::paint_progress(ui, filled, accent, progress_track);
+    } else if chrome.progress_gradient.len() >= 2 {
         // Stops along the whole bar, cut off at the position: four vertices a stop.
         let stops = chrome.progress_gradient.len();
         let at = |i: usize| readable(crate::preset::paint(&chrome.progress_gradient[i], app.accent_color()));
@@ -2398,16 +2552,13 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
         paint_heat(&over, heat, line, filled.right(), heat_shown, progress_color);
     }
     if (h > 0.0 || always) && total > 0.0 {
-        if progress_thumb {
+        if progress_thumb && (!rim || always || preview.is_some()) {
             // It sticks out above the bar, over now playing (a higher layer than the bar), so
             // it goes on a layer above both and outside the bar's clip, still under menus.
-            let over = if inline.is_some() {
-                ui.painter().clone()
-            } else {
-                ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Middle, ui.scope_id().with("seek-knob")))
-            };
+            let over = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Middle, ui.scope_id().with("seek-knob")));
             let k = if always { 1.0 } else { h };
-            let knob = pos2(filled.right(), line.center().y);
+            let x = preview.filter(|_| rim).map_or(filled.right(), |p| p.x.clamp(line.left(), line.right()));
+            let knob = pos2(x, line.center().y);
             // A knob colour of the theme's own is for a dark bar: on a light one the knob is
             // white with a hairline round it, as Windows' light sliders.
             let edge = (theme::light() && crate::preset::colour(&chrome.progress_thumb_color).is_some()).then(|| egui::Stroke::new(1.0, theme::shade(0.15)));
@@ -2425,7 +2576,11 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
                     }
                 }
                 None => {
-                    over.circle_filled(knob, chrome.progress_thumb_px * k, knob_c);
+                    let radius = chrome.progress_thumb_px * k;
+                    if rim {
+                        over.circle_filled(knob, radius + 1.0, theme::shade(0.25 * k));
+                    }
+                    over.circle_filled(knob, radius, knob_c);
                     if let Some(s) = edge {
                         over.circle_stroke(knob, chrome.progress_thumb_px * k + 0.5, s);
                     }
@@ -2436,28 +2591,33 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
                 over.circle_filled(knob, chrome.progress_thumb_px * chrome.progress_thumb_dot_frac * k, dot_c);
             }
         }
-        if let Some(p) = pointed.iter().flatten().find_map(|r| r.hover_pos()) {
+        if let Some(p) = preview {
             // The time tip goes over everything, now playing included.
             let over = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, ui.scope_id().with("seek-over")));
-            let t = ((p.x - line.left()) / line.width()).clamp(0.0, 1.0) * total;
+            let t = seconds(p);
             // Above the graph, when that's up; at its most replayed part, saying so.
-            let tip = pos2(p.x, line.top() - 16.0 - HEAT_H * heat_shown);
-            let tip_text = crate::preset::colour(&chrome.tip_text).unwrap_or(Color32::WHITE);
             let at_peak = heat.as_ref().and_then(|h| h.peak).is_some_and(|k| heat_shown > 0.5 && (egui::lerp(line.x_range(), k) - p.x).abs() <= 10.0);
-            let time = fmt_time(t as u32);
+            let time = super::fmt_left(t, total, rim && app.time_left).unwrap_or_else(|| fmt_time(t as u32));
             let label = if at_peak { crate::tr!("player-most-replayed-at", time = time) } else { time };
-            let g = widgets::time_galley(ui, &label, theme::semibold(12.0), tip_text);
-            let bg = widgets::keep_in_window(ui, Rect::from_center_size(tip, g.size() + vec2(12.0, 6.0)));
-            over.rect_filled(bg, theme::menu_radius() as f32, crate::preset::colour(&chrome.tip_fill).unwrap_or(theme::shade(0.75)));
-            over.galley(bg.min + vec2(6.0, 3.0), g, tip_text);
+            if let Some(accent) = rim_accent {
+                let anchor = line.translate(vec2(0.0, -HEAT_H * heat_shown));
+                super::glass_bar::time_tip(ui, &over, anchor, p.x, &label, &fmt_time(super::whole_length(total)), accent);
+            } else {
+                let tip = pos2(p.x, line.top() - 16.0 - HEAT_H * heat_shown);
+                let tip_text = crate::preset::colour(&chrome.tip_text).unwrap_or(Color32::WHITE);
+                let g = widgets::time_galley(ui, &label, theme::semibold(12.0), tip_text);
+                let bg = widgets::keep_in_window(ui, Rect::from_center_size(tip, g.size() + vec2(12.0, 6.0)));
+                over.rect_filled(bg, theme::menu_radius() as f32, crate::preset::colour(&chrome.tip_fill).unwrap_or(theme::shade(0.75)));
+                over.galley(bg.min + vec2(6.0, 3.0), g, tip_text);
+            }
         }
     }
     if total > 0.0
-        && let Some(p) = at(egui::Response::interact_pointer_pos)
+        && let Some(p) = interaction
     {
-        let t = ((p.x - line.left()) / line.width()).clamp(0.0, 1.0) * total;
+        let t = seconds(p);
         // Dragged with the left button: a right-click held or moved a little is the menu's.
-        if any(|r| r.dragged_by(egui::PointerButton::Primary)) {
+        if dragging {
             app.seek_drag = Some(t);
         }
         if any(|r| r.drag_stopped_by(egui::PointerButton::Primary)) || any(egui::Response::clicked) {
@@ -2468,7 +2628,6 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     // A drag here whose target went away under it (the knob or the strip, as the queue opens
     // over them) ends with no drag stopped: seek to where it got to, rather than leave the
     // line there. Only this line's drag: now playing's and the mini player's set the same.
-    let dragging = any(|r| r.dragged_by(egui::PointerButton::Primary));
     let was_id = ui.scope_id().with("seek-was-dragged");
     if ui.ctx().data_mut(|d| std::mem::replace(d.get_temp_mut_or_default::<bool>(was_id), dragging))
         && !dragging
@@ -2491,7 +2650,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     // progress line still shows it on hover). The title shortens to keep clear on the left.
     let time_c = [theme::with_alpha(theme::text_dim(), chrome.time_alpha), theme::text()];
     let time_galley = |pos: f32, left: bool| widgets::time_galley(ui, &super::fmt_running(pos, total, left), theme::weighted(chrome.time_weight, 13.0), time_c[0]);
-    let time_g = (total > 0.0 && inline.is_none()).then(|| time_galley(pos, app.time_left));
+    let time_g = (total > 0.0 && !rim).then(|| time_galley(pos, app.time_left));
     // Room for the widest it gets, all the time left from the start, so neither a click on
     // the time nor its counting down folds it away or moves it.
     let time_w = time_g.as_ref().map_or(0.0, |_| time_galley(0.0, true).size().x);
@@ -2578,11 +2737,11 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     let (art_x, song_x, middle_room, song_end) = place(if album_fits { album_text } else { plain_text }, fold);
     let (tight, compact_vol, time_fits) = room_at(song_end);
     let half = transport_half(tight, fold, spread);
-    let mid = inline.map_or_else(|| transport_at(fold).2, |(x, _)| x);
+    let mid = transport_at(fold).2;
     let show_time = time_fits && !time_under && chrome.time_at != crate::preset::TimeAt::AboveProgress;
     if cfg!(target_os = "macos") && playing && app.quiet_motion && app.panels.enabled && !app.np_open {
         // A folded clock can't change any pixels when the second rolls over.
-        let clock = (inline.is_some() || show_time || time_under || time_over).then_some(pos);
+        let clock = (time_g.is_some() && (show_time || time_under || time_over)).then_some(pos);
         let pixels = track_rect.width() * ui.ctx().pixels_per_point();
         let wait = rubioh::bar_gap(clock, total, pixels, status.speed(), app.time_left);
         super::pace::repaint_after(ui.ctx(), wait);
@@ -2714,8 +2873,14 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
                 let (r, elided) = widgets::text_at_elided(ui, pos2(ax, cy + 2.0), &s, byline_font.clone(), byline_color, (x + w - ax).max(10.0));
                 let clipped = elided || (i + 1 < t.artists.len() && r.right() > x + w);
                 cut |= clipped;
-                if let Some(id) = &a.id {
-                    let resp = ui.interact(r, ui.scope_id().with(("artist", i)), Sense::click());
+                if let Some(id) = a.id.as_ref().filter(|id| !id.trim().is_empty()) {
+                    // Punctuation between two credits belongs to neither artist.
+                    let mut area = r.intersect(byline_area);
+                    if !clipped && i + 1 < t.artists.len() {
+                        let sep = ui.painter().layout_no_wrap(", ".to_owned(), byline_font.clone(), byline_color);
+                        area.max.x -= sep.size().x;
+                    }
+                    let resp = ui.interact(area, ui.scope_id().with(("artist", i)), Sense::click());
                     let resp = named(resp, &a.name).on_hover_cursor(egui::CursorIcon::PointingHand);
                     let resp = if clipped { resp.on_hover_text(&full_artists) } else { resp };
                     menu_on.push(resp.clone());
@@ -2729,7 +2894,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
                     ui.interact(r, ui.scope_id().with(("artist-tip", i)), Sense::hover()).on_hover_text(&full_artists);
                 }
                 ax = r.right();
-                if ax > x + w {
+                if cut || ax > x + w {
                     break;
                 }
             }
@@ -2742,8 +2907,8 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
                 if room >= ALBUM_MIN_W && (fold == 0 || album_text <= w) {
                     ui.painter().text(pos2(ax, cy + 2.0), Align2::LEFT_TOP, sep, byline_font.clone(), byline_color);
                     let (r, elided) = widgets::text_at_elided(ui, pos2(ax + sep_w, cy + 2.0), &album.name, byline_font.clone(), byline_color, room);
-                    if let Some(id) = &album.id {
-                        let resp = ui.interact(r, ui.scope_id().with("album"), Sense::click());
+                    if let Some(id) = album.id.as_ref().filter(|id| !id.trim().is_empty()) {
+                        let resp = ui.interact(r.intersect(byline_area), ui.scope_id().with("album"), Sense::click());
                         let resp = named(resp, &album.name).on_hover_cursor(egui::CursorIcon::PointingHand);
                         let resp = if elided { resp.on_hover_text(&album.name) } else { resp };
                         menu_on.push(resp.clone());
@@ -3059,14 +3224,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     if mresp.clicked() {
         super::mini::toggle_mute(app, ui);
     }
-    if let Some((_, seek)) = inline {
-        let elapsed = widgets::time_galley(ui, &fmt_time(pos as u32), theme::regular(13.0), time_c[0]);
-        let at = pos2(seek.left() - 12.0 - elapsed.size().x, cy - elapsed.size().y / 2.0);
-        ui.painter().galley(at, elapsed, time_c[0]);
-        let end = widgets::time_galley(ui, &super::fmt_end(pos, total, app.time_left), theme::regular(13.0), time_c[0]);
-        let at = pos2(seek.right() + 10.0, cy - end.size().y / 2.0);
-        widgets::time_toggle(ui, Rect::from_min_size(at, end.size()), at, end, time_c, &mut app.time_left);
-    } else if let Some(g) = time_g.filter(|_| show_time) {
+    if let Some(g) = time_g.filter(|_| show_time) {
         let gap = if compact_vol { 4.0 } else { 10.0 };
         let right = vi.left() - gap;
         let at = pos2(right - g.size().x, cy - g.size().y / 2.0);

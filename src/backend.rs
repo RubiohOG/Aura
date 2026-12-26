@@ -61,6 +61,7 @@ pub enum Req {
     /// `load` comes back with the album, so an older answer can't replace a newer one.
     Album { id: String, load: u64 },
     Artist(String),
+    SearchArtist(String),
     ArtistReleases { id: String, asked: std::time::Instant, shelf: usize, source: ArtistReleaseSource },
     /// `stream`: send the first page as soon as it's in and the rest as they come,
     /// rather than all of it at the end.
@@ -216,7 +217,7 @@ impl Req {
             Req::Suggest { .. } => crate::tr!("settings-search"),
             Req::ForgetSearch(_) => crate::tr!("nav-remove-recent-search"),
             Req::Album { .. } | Req::SongAlbum(_) => crate::tr!("ui-album"),
-            Req::Artist(_) | Req::ArtistReleases { .. } => crate::tr!("ui-artist"),
+            Req::Artist(_) | Req::SearchArtist(_) | Req::ArtistReleases { .. } => crate::tr!("ui-artist"),
             Req::Playlist { .. } => crate::tr!("transfer-playlist"),
             Req::Library => crate::tr!("nav-library"),
             Req::History | Req::DiscoverHistory(_) => crate::tr!("nav-history"),
@@ -275,6 +276,9 @@ impl Req {
 
     /// Background requests fail quietly (logged, no toast).
     fn quiet(&self) -> bool {
+        if matches!(self, Req::SearchArtist(_)) {
+            return true;
+        }
         matches!(self, Req::Suggest { .. } | Req::Suggestions { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Radio { smart: true, .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(..) | Req::DiscoverHistory(_) | Req::DiscoverReleases(_) | Req::Lyrics { .. } | Req::Segments { .. } | Req::Heatmap { .. } | Req::HookPreview { .. } | Req::ArtistPicture { .. } | Req::MusicVideo(_) | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. } | Req::Related { .. } | Req::Reachable | Req::KeptListed { .. } | Req::SongAlbum(_))
     }
 }
@@ -351,6 +355,17 @@ pub enum SearchSection {
     Artists,
     Albums,
     Playlists,
+}
+
+/// Only the top result needs a banner and a verified subscription target.
+/// A browse ID is not necessarily the artist's subscription channel.
+#[derive(Default)]
+pub struct SearchArtist {
+    pub id: String,
+    pub banner: Vec<model::Thumb>,
+    pub subscribers: Option<u64>,
+    pub channel_id: Option<String>,
+    pub subscribed: bool,
 }
 
 pub struct SearchResults {
@@ -619,6 +634,8 @@ pub enum PlaylistChange {
 }
 
 pub enum Resp {
+    /// Includes errors and continuations. Only the generation still on screen may apply.
+    HomeReply { load: u64, reply: Box<Resp> },
     Home(ytm::HomePage),
     HomeMore(String, ytm::HomePage),
     QuickPicksMore { seed: String, tracks: Vec<Track> },
@@ -641,6 +658,7 @@ pub enum Resp {
     /// The next page of a playlist sent as `Collection` with the same `load`.
     CollectionMore { id: String, load: u64, tracks: Vec<Track>, set_ids: Vec<Option<String>>, more: bool, failed: bool },
     Artist(ArtistPage),
+    SearchArtist(SearchArtist, std::time::Instant),
     ArtistReleases { id: String, asked: std::time::Instant, shelf: usize, page: Option<ArtistReleasePage> },
     Library(Library),
     History(Vec<Track>),
@@ -776,7 +794,8 @@ impl Resp {
     fn is_account_scoped(&self) -> bool {
         matches!(
             self,
-            Resp::Home(_)
+            Resp::HomeReply { .. }
+                | Resp::Home(_)
                 | Resp::HomeMore(..)
                 | Resp::QuickPicksMore { .. }
                 | Resp::Suggest { .. }
@@ -801,6 +820,7 @@ impl Resp {
                 | Resp::AlreadyInPlaylist { .. }
                 | Resp::PlaylistsWith { .. }
                 | Resp::Artist(_)
+                | Resp::SearchArtist(..)
                 | Resp::ArtistReleases { .. }
                 | Resp::Link { .. }
                 | Resp::Subscribed { .. }
@@ -1635,6 +1655,7 @@ impl Backend {
 
     fn send(&self, req: Req, load: Option<u64>) {
         let (what, quiet) = (req.name(), req.quiet());
+        let home = matches!(req, Req::Home(..) | Req::HomeMore(..) | Req::MoreQuickPicks(..));
         let play_gen = match &req {
             Req::Play { generation, .. } => Some(*generation),
             _ => None,
@@ -1696,6 +1717,7 @@ impl Backend {
                 let _ = this.tx.send(Resp::ended(id, load));
             }
             let resp = match (load, resp) {
+                (Some(load), Some(reply)) if home => Some(Resp::HomeReply { load, reply: Box::new(reply) }),
                 (Some(load), Some(failed @ (Resp::Error(_) | Resp::Offline))) => Some(Resp::LoadFailed { load, failed: Box::new(failed) }),
                 (_, resp) => resp,
             };
@@ -1854,6 +1876,13 @@ impl Backend {
                 }
                 Req::Playlist { id, load, stream: true } => self.stream_playlist(id, load, me).await?,
                 Req::Artist(id) => Resp::Artist(ytm::artist(api, &id, me).await?),
+                Req::SearchArtist(id) => {
+                    let a = ytm::artist(api, &id, me).await?;
+                    Resp::SearchArtist(SearchArtist {
+                        id, banner: a.banner, subscribers: a.subscribers,
+                        channel_id: a.channel_id.filter(|_| me), subscribed: a.subscribed,
+                    }, a.asked)
+                }
                 Req::ArtistReleases { id, asked, shelf, source } => {
                     let page = ytm::artist_releases(api, &source, me).await;
                     if let Err(err) = &page {

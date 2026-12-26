@@ -78,8 +78,11 @@ pub(super) fn configure(look: &mut Preset) {
     c.play_button = PlayButton::Ghost;
     c.transport_gap = 0.78;
     c.progress_color = "white".into();
-    c.progress_radius = 2.0;
-    c.progress_thumb_px = 5.0;
+    c.progress_at = super::ProgressAt::Top;
+    c.progress_px = 1.5;
+    c.progress_track = 0.07;
+    c.progress_radius = 1.0;
+    c.progress_thumb_px = 4.0;
     c.bar_border_alpha = Some(0.20);
     c.bar_shadow = Some([8.0, 24.0, 0.42]);
     look.app.bar_alpha = 0.76;

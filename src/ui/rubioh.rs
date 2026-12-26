@@ -193,14 +193,23 @@ pub(super) fn title(ui: &mut Ui, center_y: f32) -> Rect {
     use egui::emath::GuiRounding as _;
     let (r, _) = ui.allocate_exact_size(vec2(120.0, 36.0), Sense::hover());
     let name = widgets::galley(ui, crate::tr!("rubioh-brand"), theme::bold(20.0), theme::text(), r.width());
-    let byline = widgets::galley(ui, crate::tr!("rubioh-byline"), theme::regular(12.0), theme::text_dim(), r.width());
-    // Align the ink, including the descender in “by”, independently of font metrics.
-    let gap = 3.0;
-    let top = center_y - (name.mesh_bounds.height() + gap + byline.mesh_bounds.height()) * 0.5;
-    let lower = top + name.mesh_bounds.height() + gap;
-    for (line, y, color) in [(name, top, theme::text()), (byline, lower, theme::text_dim())] {
-        let pos = pos2(r.left(), y) - line.mesh_bounds.min.to_vec2();
-        ui.painter().galley(pos.round_to_pixels(ui.ctx().pixels_per_point()), line, color);
+    let gap = 5.0;
+    let remaining = r.width() - name.mesh_bounds.width() - gap;
+    let byline = widgets::galley(ui, crate::tr!("rubioh-byline"), theme::regular(11.0), theme::text_dim(), remaining);
+    // Both faces share one baseline. Center their combined ink, including the y's descender.
+    let baseline = |text: &egui::Galley| {
+        text.rows.first().and_then(|row| row.glyphs.first().map(|g| row.pos.y + g.pos.y)).unwrap_or_default()
+    };
+    let offset = baseline(&name) - baseline(&byline);
+    let bounds = name.mesh_bounds.union(byline.mesh_bounds.translate(vec2(0.0, offset)));
+    let y = center_y - bounds.center().y;
+    let x = r.left() + name.mesh_bounds.width() + gap;
+    let ppp = ui.ctx().pixels_per_point();
+    let pos = pos2(r.left() - name.mesh_bounds.left(), y);
+    ui.painter().galley(pos.round_to_pixels(ppp), name, theme::text());
+    if remaining >= byline.mesh_bounds.width() {
+        let pos = pos2(x - byline.mesh_bounds.left(), y + offset);
+        ui.painter().galley(pos.round_to_pixels(ppp), byline, theme::text_dim());
     }
     r
 }

@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 use egui::{Align2, Color32, Rect, RichText, Sense, Ui, Vec2, pos2, vec2};
 
 use super::arrive;
+use super::navigation::GridLayout;
 use super::widgets::{self, HeaderButton, RowOpts, card, card_sized, chip, h_scroll, h_scroll_widths, named, paint_cover, pill, shelf_arrows, shelf_header, shelf_header_action, track_row};
 use super::find::{ListFind, Sort};
 use super::row_drag::{self, RowDrag};
@@ -17,6 +18,7 @@ use crate::theme::{self, icon};
 use crate::ytm::{Scope, Spelling};
 
 pub(super) mod onda;
+mod cristal;
 
 const CARD: f32 = 180.0;
 const CARD_WIDE: f32 = 320.0;
@@ -38,14 +40,40 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
     }
     ui.set_opacity(0.15 + 0.85 * t);
     let page = app.page.clone();
-    let insets = app.page_insets;
-    if page == Page::Home && app.look().app.scrollbar_home_hidden {
+    let mut insets = app.page_insets;
+    if matches!(page, Page::Home | Page::Discover) && app.look().app.scrollbar_home_hidden {
         let bar = &mut ui.spacing_mut().scroll;
         (bar.dormant_handle_opacity, bar.active_handle_opacity, bar.interact_handle_opacity) = (0.0, 0.0, 0.0);
     }
-    // Each page (each album, each search) keeps its own scroll position.
-    // A search's Show all too, so closing it goes back to where the results were.
-    let mut area = egui::ScrollArea::vertical().id_salt(("page", &page, app.search_all_shown(), page == Page::Home && app.discover.more)).auto_shrink(false);
+    // Each search tab and its expanded sections have independent scroll areas.
+    let scope = match &page {
+        Page::Search(q) => app.scope_for(q),
+        _ => Scope::Everywhere,
+    };
+    // Placeholders need a separate scroll area. Otherwise their short bounds
+    // trigger kinetic overscroll as soon as the real results return.
+    let ready = match &page {
+        Page::Home => app.home.as_ref().is_some_and(|h| !h.shelves.is_empty()),
+        Page::Search(q) => shown_results(&app.search, &app.scoped, q, scope).is_some(),
+        Page::Artist(id) => app.artist.as_ref().is_some_and(|a| a.id == *id),
+        _ => !app.loading,
+    };
+    let section = app.search_all_shown();
+    if app.panels.enabled && let Page::Search(q) = &page {
+        // The results scroll beneath the categories, even when the toolbar
+        // is overlaid on the page. Consume its inset only once.
+        ui.add_space(insets[0] + 4.0);
+        insets[0] = 0.0;
+        cristal::categories(app, ui, q, scope, section);
+    }
+    let salt = ("page", &page, scope, section, ready);
+    let mut area = egui::ScrollArea::vertical().id_salt(salt).auto_shrink(false);
+    if ready && let Some(y) = app.navigation.restore_y.take() {
+        // Old kinetic velocity and scroll limits must not fight a restored visit.
+        // ScrollArea turns the salt into an IdSalt before making its persistent ID.
+        egui::scroll_area::State::default().store(ui.ctx(), ui.make_persistent_id(egui::IdSalt::new(salt)));
+        area = area.vertical_scroll_offset(y);
+    }
     // At the window's right edge: clear of where it resizes the window.
     ui.spacing_mut().scroll.bar_outer_margin += super::titlebar::edge_inset();
     // Dev hook: YTM_SCROLL=<px> pins the page scroll, for screenshots of lower sections.
@@ -58,45 +86,48 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
     if toolbar {
         area = area.max_height((ui.available_height() - insets[1] - 82.0).max(64.0));
     }
-    let out = area.show(ui, |ui| {
+    let out = area.show_viewport(ui, |ui, viewport| {
         let trailing = if app.panels.enabled { f32::from(crate::preset::rubioh::INSET) } else { 20.0 };
         ui.set_max_width((ui.available_width() - trailing).max(0.0));
-        ui.add_space(18.0 * (1.0 - t) + insets[0]);
+        let padding = 18.0 * (1.0 - t) + insets[0];
+        ui.add_space(padding);
+        let mut grid = GridLayout::new(&app.navigation, ui.available_width(), viewport.top(), ui.clip_rect().top() + padding);
+        grid.set_bottom(ui.clip_rect().bottom() - insets[1] - 12.0);
         // Choosing a match for a transferred song follows onto every page but the
         // transfer's own, so hunting the right version never looks like it lost the pick.
         if page != Page::Transfer {
             super::transfer::pick_banner(app, ui);
         }
         match &page {
-            Page::Home if app.panels.enabled => {
-                if super::discover::show(app, ui, now) {
-                    home(app, ui, now);
-                }
-            }
-            Page::Home => home(app, ui, now),
+            Page::Home => home(app, ui, now, &mut grid),
+            Page::Discover => super::discover::show(app, ui, now),
             Page::Explore => explore(app, ui, now),
             Page::NewReleases => new_releases(app, ui, now),
             Page::Mood(p) => mood(app, ui, p, now),
-            Page::Search(q) => search(app, ui, q, now),
+            Page::Search(q) => search(app, ui, q, now, &mut grid),
             Page::Album(id) | Page::Playlist(id) => collection(app, ui, id, now),
             Page::Artist(id) => artist(app, ui, id, now),
-            Page::Library(tab) => library(app, ui, *tab, now),
+            Page::Library(tab) => library(app, ui, *tab, now, &mut grid),
             Page::Settings => {}
             Page::Transfer => super::transfer::page(app, ui, now),
             Page::Jam => super::jam::page(app, ui),
         }
-        let bottom = if page == Page::Home && app.panels.enabled && !app.discover.more {
+        let bottom = if page == Page::Discover {
             // The final list already advances the cursor by one row spacing.
             (f32::from(crate::preset::rubioh::INSET) - ui.spacing().item_spacing.y).max(0.0)
         } else {
             40.0
         };
         ui.add_space(if toolbar { 8.0 } else { bottom + insets[1] });
+        grid
     });
+    if ready && app.page == page && app.search_all_shown() == section && app.panels.enabled {
+        app.navigation.finish_grid(out.inner, out.content_size.y - out.inner_rect.height(), ui.ctx());
+    }
     app.page_scrolled = out.state.clamped_offset().y;
     selection_bar(app, ui.ctx(), &page, if toolbar { out.inner_rect.with_max_y(bottom_edge) } else { out.inner_rect });
     // Infinite scroll on home: fetch the next shelves when nearing the bottom.
-    if page == Page::Home && (!app.panels.enabled || app.discover.more) {
+    if page == Page::Home && !app.home_loading {
         let remaining = out.content_size.y - (out.state.clamped_offset().y + out.inner_rect.height());
         if let Some(h) = &mut app.home {
             // A failed fetch reports nothing (it's a quiet request): allow a retry later.
@@ -107,7 +138,7 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
                 && let Some(token) = h.continuation.clone()
             {
                 h.loading_more = Some(now);
-                app.backend.request(crate::backend::Req::HomeMore(token, app.home_videos));
+                app.backend.request_load(crate::backend::Req::HomeMore(token, app.home_videos), app.home_load);
             }
         }
     }
@@ -350,7 +381,9 @@ fn song_grid(ui: &mut Ui, rows_ctx: &Rows, liked: &HashSet<String>, acts: &mut V
     let col_w = ((avail + 16.0) / cols - 16.0).max(1.0);
     let mut picked = None;
     let dur_w = widgets::list_dur_w(tracks.iter().copied());
-    let (_, reached_end) = h_scroll(ui, id, nudge, tracks.len().div_ceil(rows.max(1)), col_w, 16.0, |ui| {
+    // Keep a sparse song list aligned with its heading in the full-width grid.
+    let columns = tracks.len().div_ceil(rows.max(1)).max(cols as usize);
+    let (_, reached_end) = h_scroll(ui, id, nudge, columns, col_w, 16.0, |ui| {
         ui.spacing_mut().item_spacing.x = 16.0;
         for (c, col) in tracks.chunks(rows.max(1)).enumerate() {
             ui.allocate_ui(vec2(col_w, rows as f32 * 60.0), |ui| {
@@ -692,7 +725,10 @@ fn selection_bar(app: &mut App, ctx: &egui::Context, page: &Page, area: Rect) {
 
 // ------------------------------------------------------------------ home
 
-fn home(app: &mut App, ui: &mut Ui, now: f64) {
+fn home(app: &mut App, ui: &mut Ui, now: f64, grid: &mut GridLayout) {
+    if app.panels.enabled {
+        super::discover::header(ui, &mut app.actions, false);
+    }
     if let Some(h) = &app.home
         && !h.chips.is_empty()
     {
@@ -725,12 +761,27 @@ fn home(app: &mut App, ui: &mut Ui, now: f64) {
     // Each chip's feed scrolls on its own.
     let chip = h.chips.iter().find(|c| c.selected).map(|c| c.title.as_str());
     let mut hide_title = None;
+    let mut occurrences = std::collections::HashMap::new();
+    grid.partial = h.continuation.is_some();
+    let mut saved = (app.navigation.restore_rows && !h.shelves.is_empty()).then(|| app.navigation.take_rows());
     for (i, s) in h.shelves.iter().enumerate() {
         if app.hidden_home.iter().any(|t| same_home_section(t, &s.title)) {
             continue;
         }
         let mut hide = false;
-        let id = format!("{:?}", ("home", i, &s.title, chip));
+        let group = (&s.title, &s.strapline, s.speed_dial);
+        let occurrence = occurrences.entry(group).or_insert(0_u32);
+        let key = egui::Id::unique((group, *occurrence));
+        *occurrence += 1;
+        let id = format!("home-{}", egui::Id::unique((key, chip)).value());
+        let y = ui.cursor().top();
+        let mut restore = |cards: &[&Card]| {
+            let mut pos = saved.as_mut()?.remove(&key).unwrap_or_default();
+            if !cards.is_empty() {
+                pos.relocate(cards);
+            }
+            Some(pos)
+        };
         let title = home_label(&s.title);
         match &s.kind {
             ShelfKind::Cards(cards) => {
@@ -738,23 +789,47 @@ fn home(app: &mut App, ui: &mut Ui, now: f64) {
                 if cards.is_empty() {
                     continue;
                 }
+                if let Some(pos) = restore(&cards) {
+                    widgets::restore_shelf(ui.ctx(), &id, pos);
+                }
                 let (strap, thumb) = if s.own { (None, None) } else { (s.strapline.as_deref(), s.strap_thumb.as_deref()) };
                 if s.speed_dial {
                     speed_dial_shelf(ui, &app.liked, &mut app.actions, &id, title, strap, thumb, &cards, widescreen, Some(&mut hide));
                 } else {
                     cards_shelf(ui, &app.liked, &mut app.actions, &id, title, strap, thumb, &cards, widescreen, Some(&mut hide));
                 }
+                if let Some(mut pos) = widgets::shelf_position(ui.ctx(), &id) {
+                    if !s.speed_dial {
+                        pos.remember_card(&cards);
+                    }
+                    app.navigation.remember_row(key, pos);
+                }
             }
             ShelfKind::Songs { tracks, rows: n, episodes } => {
+                if let Some(pos) = restore(&[]) {
+                    widgets::restore_shelf(ui.ctx(), &id, pos);
+                }
                 let more = picks == Some(i) && !h.picks_loading && !h.picks_expanded;
                 if song_grid(ui, &rows, &app.liked, &mut app.actions, &id, title, s.strapline.as_deref(), tracks, *n, !*episodes, more, Some(&mut hide)) && more {
                     more_picks = tracks.last().map(|t| t.id.clone());
                 }
+                if let Some(pos) = widgets::shelf_position(ui.ctx(), &id) {
+                    app.navigation.remember_row(key, pos);
+                }
             }
         }
+        grid.shelf(i, key, y, ui.cursor().top());
         if hide {
             hide_title = Some(s.title.clone());
         }
+    }
+    if let Some(unseen) = saved {
+        if grid.partial {
+            for (key, pos) in unseen {
+                app.navigation.remember_row(key, pos);
+            }
+        }
+        app.navigation.restore_rows = false;
     }
     if let Some(t) = hide_title {
         app.hidden_home.push(t);
@@ -765,7 +840,7 @@ fn home(app: &mut App, ui: &mut Ui, now: f64) {
         && let Some(h) = &mut app.home
     {
         h.picks_loading = true;
-        app.backend.request(crate::backend::Req::MoreQuickPicks(seed));
+        app.backend.request_load(crate::backend::Req::MoreQuickPicks(seed), app.home_load);
     }
     if loading_more {
         widgets::skeleton(ui, now, 1, CARD);
@@ -838,41 +913,51 @@ fn speed_dial_shelf(ui: &mut Ui, liked: &HashSet<String>, acts: &mut Vec<Action>
         acts.push(Action::Go(Page::Library(LibTab::History)));
     }
     let nudge = r as i32 - l as i32;
+    let mut draw = |ui: &mut Ui, i: usize, width: f32| {
+        let c = cards[i];
+        let is_liked = matches!(&c.target, Target::Song(t) if liked.contains(&t.id));
+        arrive::item(ui, g, 1 + i, 16.0, |ui| card_sized(ui, c, vec2(width, CARD), width > CARD, is_liked, None, acts));
+    };
     if !speed_dial_wide(cards, widescreen) {
         let rows = speed_dial_rows(cards.len(), widgets::shelf_visible(ui.available_width(), CARD, 18.0));
-        h_scroll(ui, id, nudge, cards.len().div_ceil(rows), CARD, 18.0, |ui| {
-            ui.spacing_mut().item_spacing.x = 18.0;
-            for (col, stack) in cards.chunks(rows).enumerate() {
-                ui.vertical(|ui| {
-                    ui.set_width(CARD);
-                    ui.spacing_mut().item_spacing.y = 18.0;
-                    for (row, c) in stack.iter().enumerate() {
-                        let is_liked = matches!(&c.target, Target::Song(t) if liked.contains(&t.id));
-                        arrive::item(ui, g, 1 + col * rows + row, 16.0, |ui| card(ui, c, CARD, is_liked, None, acts));
-                    }
-                });
-            }
+        let cols = cards.len().div_ceil(rows);
+        h_scroll(ui, id, nudge, cols, CARD, 18.0, |ui| {
+            speed_dial_grid(ui, cols, rows, |ui, col, row| {
+                let i = col * rows + row;
+                if i < cards.len() {
+                    draw(ui, i, CARD);
+                }
+            });
         });
         return;
     }
     let columns = speed_dial_columns(cards, widescreen);
     let widths: Vec<f32> = columns.iter().map(|(w, _)| *w).collect();
-    if !speed_dial_two_rows(&widths, ui.available_width(), 18.0) {
+    if columns.len() == cards.len() || !speed_dial_two_rows(&widths, ui.available_width(), 18.0) {
         let single: Vec<(usize, &Card, f32)> = cards.iter().enumerate().map(|(i, &c)| (i, c, card_width(c, widescreen))).collect();
         let widths: Vec<f32> = single.iter().map(|(_, _, w)| *w).collect();
         h_scroll_widths(ui, id, nudge, &widths, 18.0, |ui| draw_card_row(ui, liked, acts, g, &single));
         return;
     }
     h_scroll_widths(ui, id, nudge, &widths, 18.0, |ui| {
-        ui.spacing_mut().item_spacing.x = 18.0;
-        for (w, stack) in &columns {
-            ui.vertical(|ui| {
-                ui.set_width(*w);
-                ui.spacing_mut().item_spacing.y = 18.0;
-                for &i in stack {
-                    let c = cards[i];
-                    let is_liked = matches!(&c.target, Target::Song(t) if liked.contains(&t.id));
-                    arrive::item(ui, g, 1 + i, 16.0, |ui| card_sized(ui, c, vec2(*w, CARD), *w > CARD, is_liked, None, acts));
+        speed_dial_grid(ui, columns.len(), 2, |ui, col, row| {
+            let (width, stack) = &columns[col];
+            if let Some(&i) = stack.get(row) {
+                draw(ui, i, *width);
+            }
+        });
+    });
+}
+
+/// Lay out the whole row together so a shorter artist caption can't pull up
+/// the cover below it. Incomplete columns always come last.
+fn speed_dial_grid(ui: &mut Ui, cols: usize, rows: usize, mut cell: impl FnMut(&mut Ui, usize, usize)) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::splat(18.0);
+        for row in 0..rows {
+            ui.horizontal_top(|ui| {
+                for col in 0..cols {
+                    cell(ui, col, row);
                 }
             });
         }
@@ -883,7 +968,7 @@ fn speed_dial_shelf(ui: &mut Ui, liked: &HashSet<String>, acts: &mut Vec<Action>
 /// odd) paged whole, while those columns reach the page's edge. Where `visible` columns
 /// would leave it short, one row, which does reach it or shows every card.
 fn speed_dial_rows(cards: usize, visible: usize) -> usize {
-    if cards.div_ceil(2) >= visible { 2 } else { 1 }
+    if cards > 1 && cards.div_ceil(2) >= visible { 2 } else { 1 }
 }
 
 /// Whether the speed dial needs the widescreen layout: only with widescreen cards on and
@@ -996,8 +1081,7 @@ fn new_releases(app: &mut App, ui: &mut Ui, now: f64) {
     let acts = &mut app.actions;
     ui.add_space(14.0);
     let g = arrive::group(ui, "new-releases");
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(20.0, 22.0);
+    widgets::cover_grid(ui, e.new_all.len(), CARD, vec2(20.0, 22.0), |ui| {
         for (i, c) in e.new_all.iter().enumerate() {
             arrive::item(ui, g, i, 16.0, |ui| card(ui, c, CARD, false, None, acts));
         }
@@ -1129,19 +1213,14 @@ pub(super) fn page_title(ui: &mut Ui, title: &str) {
 
 // ------------------------------------------------------------------ search
 
-fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
+fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64, grid: &mut GridLayout) {
     // The pick banner draws above the page, in `page`; this page's rows pick for the match.
     let pick = app.xfer.picking.is_some();
     if let Some(section) = app.search_all_shown() {
-        search_all(app, ui, q, section, pick, now);
+        search_all(app, ui, q, section, pick, now, grid);
         return;
     }
-    if app.panels.enabled && !onda::short_window(ui) {
-        ui.add_space(8.0);
-        onda::title(ui, tr!("settings-search-results"));
-        ui.add_space(10.0);
-    }
-    if app.logged_in {
+    if app.logged_in && !app.panels.enabled {
         scope_tabs(app, ui, q);
     }
     let scope = app.scope_for(q);
@@ -1170,8 +1249,16 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
     let videos: Vec<&Track> = r.videos.iter().filter(|t| rows.shows(t)).collect();
     let episodes: Vec<&Track> = r.episodes.iter().filter(|t| rows.shows(t)).collect();
     // A list whose rows are all hidden (explicit ones, say) can still have more to show.
-    let more = r.tracks_more.is_some() || r.videos_more.is_some();
-    if !more && tracks.is_empty() && videos.is_empty() && r.artists.is_empty() && r.albums.is_empty() && r.playlists.is_empty() && r.community.is_empty() && r.podcasts.is_empty() && episodes.is_empty() {
+    let hide_videos = app.hide_search_videos;
+    let more = r.tracks_more.is_some() || !hide_videos && r.videos_more.is_some();
+    let own_top = r.top.as_ref().filter(|c| match &c.target {
+        Target::Song(t) => rows.shows(t) && !(hide_videos && t.video),
+        _ => true,
+    });
+    if !more && tracks.is_empty() && (videos.is_empty() || hide_videos) && own_top.is_none() && r.artists.is_empty() && r.albums.is_empty() && r.playlists.is_empty() && r.community.is_empty() && r.podcasts.is_empty() && episodes.is_empty() {
+        if rows.onda {
+            return cristal::empty(app, ui, q, scope);
+        }
         page_title(
             ui,
             match scope {
@@ -1181,21 +1268,6 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
             },
         );
         return;
-    }
-    if rows.onda {
-        ui.horizontal_wrapped(|ui| {
-            chip(ui, tr!("nav-all-results"), true);
-            for (section, label, available) in [
-                (SearchSection::Songs, tr!("nav-songs"), !tracks.is_empty() || r.tracks_more.is_some()),
-                (SearchSection::Artists, tr!("nav-artists"), !r.artists.is_empty() || !r.all_artists.is_empty()),
-                (SearchSection::Albums, tr!("nav-albums"), !r.albums.is_empty() || !r.all_albums.is_empty()),
-                (SearchSection::Playlists, tr!("nav-playlists"), !r.playlists.is_empty() || !r.all_playlists.is_empty()),
-                (SearchSection::Videos, tr!("nav-videos"), !app.hide_search_videos && (!videos.is_empty() || r.videos_more.is_some())),
-            ] {
-                if available && chip(ui, label, false).clicked() { show_all = Some(section); }
-            }
-        });
-        ui.add_space(if onda::short_window(ui) { 4.0 } else { 12.0 });
     }
     // The spelling the answer went by, as it says so.
     match &r.spelling {
@@ -1207,30 +1279,36 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
             ui.add_space(6.0);
             let text = RichText::new(tr!("nav-did-you-mean", query = words.as_str())).font(theme::regular(14.0)).color(theme::text_dim());
             if ui.add(egui::Label::new(text).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                acts.push(Action::Go(Page::Search(words.clone())));
+                acts.push(Action::SearchIn(words.clone(), scope));
             }
         }
         None => {}
     }
-    ui.add_space(8.0);
-    // YouTube Music's own Top result, unless it's a song or video that's hidden here.
-    let hide_videos = app.hide_search_videos;
-    let own_top = r.top.as_ref().filter(|c| match &c.target {
-        Target::Song(t) => rows.shows(t) && !(hide_videos && t.video),
-        _ => true,
-    });
+    if !rows.onda { ui.add_space(8.0); }
     // Without one (your library, your uploads): the first artist when the query names
     // one, otherwise the first song.
-    let split = ui.available_width() >= TOP_RESULT_W + TOP_RESULT_GAP + SONGS_MIN_W
+    let split = ui.available_width() >= (if rows.onda { 310.0 } else { TOP_RESULT_W }) + TOP_RESULT_GAP + SONGS_MIN_W
         && (!rows.onda || !tracks.is_empty());
-    let top_w = if split { (ui.available_width()*0.44).clamp(360.0, 620.0) } else { ui.available_width() };
-    let design = rows.onda.then_some((top_w, rows.accent));
+    let top_w = if split { ((ui.available_width() - TOP_RESULT_GAP)*0.475).clamp(300.0, 740.0) } else { ui.available_width() };
+    let lead = own_top.or_else(|| r.artists.first().filter(|a| a.title.eq_ignore_ascii_case(q.trim())));
+    // Load only the leading artist's header, without blocking search or replacing
+    // an open artist page. A failed lookup leaves the original portrait intact.
+    if rows.onda && !pick
+        && let Some(Card { target: Target::Artist(id), .. }) = lead
+        && app.search_artist.as_ref().is_none_or(|a| a.id != *id)
+    {
+        app.search_artist = Some(crate::backend::SearchArtist { id: id.clone(), ..Default::default() });
+        app.backend.request(crate::backend::Req::SearchArtist(id.clone()));
+    }
+    let preview = rows.onda.then(|| cristal::preview_rows(ui));
+    let design = preview.as_ref().map(|look| cristal::Top {
+        width: top_w, height: look.height * 4.0 + ui.spacing().item_spacing.y * 3.0,
+        accent: rows.accent, artist: app.search_artist.as_ref(), busy: app.subscriptions.busy(),
+    });
     let top_card = |ui: &mut Ui, acts: &mut Vec<Action>| {
-        if let Some(top) = own_top {
+        if let Some(top) = lead {
             let liked_top = matches!(&top.target, Target::Song(t) if liked.contains(&t.id));
             top_result(ui, top, liked_top, pick, acts, design);
-        } else if let Some(top) = r.artists.first().filter(|a| a.title.eq_ignore_ascii_case(q.trim())) {
-            top_result(ui, top, false, false, acts, design);
         } else if let Some(t) = tracks.first().copied() {
             let c = Card {
                 title: t.title.clone(),
@@ -1248,17 +1326,18 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
         ui.vertical(|ui| {
             ui.horizontal(|ui| {
                 // The pill's height from the start, so the heading is centred beside it.
-                if !pick && !tracks.is_empty() {
+                if rows.onda || !pick && !tracks.is_empty() {
                     ui.set_min_height(38.0);
                 }
                 ui.label(RichText::new(crate::tr!("nav-songs")).font(theme::bold(24.0)));
                 // A song played alone starts its radio; this plays the songs found, in order
                 // (these and More songs), as a list does.
-                if !pick && !tracks.is_empty() && pill(ui, crate::tr!("ui-play"), Some(icon::PLAY), true).clicked() {
+                if !rows.onda && !pick && !tracks.is_empty() && pill(ui, crate::tr!("ui-play"), Some(icon::PLAY), true).clicked() {
                     acts.push(Action::PlayFound(tracks.iter().map(|&t| t.clone()).collect(), 0));
                 }
                 // Here when there's no More songs to put it on.
-                if (tracks.len() <= 4 && r.tracks_more.is_some() || rows.onda && tracks.len() > 4) && show_all_pill(ui) {
+                let expand = if rows.onda { cristal::show_all(ui) } else { tracks.len() <= 4 && r.tracks_more.is_some() && show_all_pill(ui) };
+                if expand {
                     show_all = Some(SearchSection::Songs);
                 }
             });
@@ -1271,7 +1350,10 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
                 ui.push_id(i, |ui| {
                     row_drag::grip(ui, drag, ids("songs"), i, t);
                     let o = RowOpts { pick, plays_col, dur_w, ..rows.opts(liked, t, None, false) };
-                    let resp = arrive::item(ui, g, i, 10.0, |ui| track_row(ui, t, &o, acts));
+                    let resp = arrive::item(ui, g, i, 10.0, |ui| match &preview {
+                        Some(look) => widgets::track_row_with_look(ui, t, &o, None, acts, look, None),
+                        None => track_row(ui, t, &o, acts),
+                    });
                     if widgets::row_activated(ui, &resp, pick) {
                         acts.push(play(t));
                     }
@@ -1295,14 +1377,15 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
         }
     }
     if rows.onda {
-        for (section, label, name, cards, all) in [
-            (SearchSection::Albums, tr!("nav-albums"), "albums", &r.albums, &r.all_albums),
-            (SearchSection::Artists, tr!("nav-artists"), "artists", &r.artists, &r.all_artists),
-        ] {
-            if cards.is_empty() { continue; }
-            ui.add_space(20.0);
-            let button = (!all.is_empty()).then(|| HeaderButton::new(tr!("nav-show-all")));
-            if onda::shelf(ui, &shelf(name), label, cards, acts, button, false).1 { show_all = Some(section); }
+        if !r.albums.is_empty() && cristal::albums(ui, &shelf("albums"), r, acts) {
+            show_all = Some(SearchSection::Albums);
+        }
+        if !r.artists.is_empty() {
+            ui.add_space(16.0);
+            let button = Some(HeaderButton::new(tr!("nav-show-all")));
+            if onda::shelf(ui, &shelf("artists"), tr!("nav-artists"), &r.artists, acts, button, false).1 {
+                show_all = Some(SearchSection::Artists);
+            }
         }
     } else {
         if found_cards(ui, &shelf("artists"), crate::tr!("nav-artists"), &r.artists, &r.all_artists, acts) {
@@ -1379,8 +1462,8 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
         }
         row_drag::carry(ui, drag, ids("episodes"));
     }
-    if show_all.is_some() {
-        app.show_search_all(show_all);
+    if let Some(section) = show_all {
+        acts.push(Action::SearchCategory(Some(section)));
     }
 }
 
@@ -1434,7 +1517,7 @@ fn found_cards(ui: &mut Ui, id: &str, title: &str, cards: &[Card], all: &[Card],
 }
 
 /// A search's Show all for artists, albums or playlists: every one found, in a grid.
-fn search_all_cards(app: &mut App, ui: &mut Ui, q: &str, scope: Scope, section: SearchSection) {
+fn search_all_cards(app: &mut App, ui: &mut Ui, q: &str, scope: Scope, section: SearchSection, grid: &mut GridLayout) {
     let Some(r) = shown_results(&app.search, &app.scoped, q, scope) else { return };
     let (title, cards) = match section {
         SearchSection::Artists => (crate::tr!("nav-artists"), if r.all_artists.is_empty() { &r.artists } else { &r.all_artists }),
@@ -1442,37 +1525,43 @@ fn search_all_cards(app: &mut App, ui: &mut Ui, q: &str, scope: Scope, section: 
         SearchSection::Playlists => (crate::tr!("nav-playlists"), if r.all_playlists.is_empty() { &r.playlists } else { &r.all_playlists }),
         SearchSection::Songs | SearchSection::Videos => return,
     };
+    if app.panels.enabled && cards.is_empty() {
+        return cristal::empty(app, ui, q, scope);
+    }
     let acts = &mut app.actions;
     let mut close = false;
     ui.add_space(8.0);
     ui.horizontal(|ui| {
         ui.set_min_height(38.0);
-        close = widgets::icon_button(ui, icon::CHEVRON_LEFT, 20.0, crate::tr!("nav-back"), false).clicked();
+        close = !app.panels.enabled && widgets::icon_button(ui, icon::CHEVRON_LEFT, 20.0, crate::tr!("nav-back"), false).clicked();
         ui.label(RichText::new(title).font(theme::bold(24.0)));
+        if app.panels.enabled {
+            ui.label(RichText::new(crate::i18n::count(cards.len() as u64)).color(theme::text_dim()));
+        }
     });
     ui.add_space(14.0);
     let g = arrive::group(ui, ("search-all", section));
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(20.0, 22.0);
+    widgets::cover_grid(ui, cards.len(), CARD, vec2(20.0, 22.0), |ui| {
         for (i, c) in cards.iter().enumerate() {
-            arrive::item(ui, g, i, 16.0, |ui| card(ui, c, CARD, false, None, acts));
+            let rect = arrive::item(ui, g, i, 16.0, |ui| card_sized(ui, c, Vec2::splat(CARD), false, false, None, acts));
+            grid.card(i, &c.target, rect);
         }
     });
     if close {
-        app.show_search_all(None);
+        app.previous_page();
     }
 }
 
 /// A search's Show all: every song or video found, the next page loading as the end of
 /// the list comes near, until YouTube Music has no more.
-fn search_all(app: &mut App, ui: &mut Ui, q: &str, section: SearchSection, pick: bool, now: f64) {
+fn search_all(app: &mut App, ui: &mut Ui, q: &str, section: SearchSection, pick: bool, now: f64, grid: &mut GridLayout) {
     let scope = app.scope_for(q);
     if shown_results(&app.search, &app.scoped, q, scope).is_none() {
         placeholder(app, ui, now, 2, CARD);
         return;
     }
     if matches!(section, SearchSection::Artists | SearchSection::Albums | SearchSection::Playlists) {
-        search_all_cards(app, ui, q, scope, section);
+        search_all_cards(app, ui, q, scope, section, grid);
         return;
     }
     let rows = Rows::new(app, now);
@@ -1484,6 +1573,9 @@ fn search_all(app: &mut App, ui: &mut Ui, q: &str, section: SearchSection, pick:
         SearchSection::Videos => (crate::tr!("nav-videos"), &r.videos, r.videos_more.is_some(), r.videos_more_loading),
     };
     let found: Vec<&Track> = found.iter().filter(|t| rows.shows(t)).collect();
+    if rows.onda && found.is_empty() && !more {
+        return cristal::empty(app, ui, q, scope);
+    }
     let acts = &mut app.actions;
     let liked = &app.liked;
     let drag = &mut app.row_drag;
@@ -1491,10 +1583,13 @@ fn search_all(app: &mut App, ui: &mut Ui, q: &str, section: SearchSection, pick:
     ui.add_space(8.0);
     ui.horizontal(|ui| {
         ui.set_min_height(38.0);
-        if widgets::icon_button(ui, icon::CHEVRON_LEFT, 20.0, crate::tr!("nav-back"), false).clicked() {
+        if !rows.onda && widgets::icon_button(ui, icon::CHEVRON_LEFT, 20.0, crate::tr!("nav-back"), false).clicked() {
             close = true;
         }
         ui.label(RichText::new(title).font(theme::bold(24.0)));
+        if rows.onda && !more && !found.is_empty() {
+            ui.label(RichText::new(crate::i18n::count(found.len() as u64)).color(theme::text_dim()));
+        }
         if !pick && section == SearchSection::Songs && !found.is_empty() && pill(ui, crate::tr!("ui-play"), Some(icon::PLAY), true).clicked() {
             acts.push(Action::PlayFound(found.iter().map(|&t| t.clone()).collect(), 0));
         }
@@ -1525,7 +1620,7 @@ fn search_all(app: &mut App, ui: &mut Ui, q: &str, section: SearchSection, pick:
         load = !loading && ui.is_rect_visible(near);
     }
     if close {
-        app.show_search_all(None);
+        app.previous_page();
     } else if load {
         search_more(app, q, scope, section);
     }
@@ -1560,7 +1655,7 @@ fn scope_tabs(app: &mut App, ui: &mut Ui, q: &str) {
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
-        for (scope, label) in [(Scope::Everywhere, "YT Music"), (Scope::Library, crate::tr!("nav-library")), (Scope::Uploads, crate::tr!("nav-uploads"))] {
+        for (scope, label) in [(Scope::Everywhere, tr!("nav-search-service")), (Scope::Library, crate::tr!("nav-library")), (Scope::Uploads, crate::tr!("nav-uploads"))] {
             if chip(ui, label, scope == shown).clicked() {
                 picked = Some(scope);
             }
@@ -1570,6 +1665,7 @@ fn scope_tabs(app: &mut App, ui: &mut Ui, q: &str) {
     match picked {
         Some(scope) if scope == shown => app.refresh(),
         Some(scope) => {
+            app.navigation.restore_y = None;
             app.search_scope = (q.to_owned(), scope);
             app.page_loaded();
         }
@@ -1592,22 +1688,26 @@ const TOP_RESULT_GAP: f32 = 24.0;
 const SONGS_MIN_W: f32 = 320.0;
 
 /// `pick`: choosing a transfer match, so clicking a song picks it.
-fn top_result(ui: &mut Ui, c: &Card, liked: bool, pick: bool, acts: &mut Vec<Action>, design: Option<(f32, Color32)>) {
+fn top_result(ui: &mut Ui, c: &Card, liked: bool, pick: bool, acts: &mut Vec<Action>, design: Option<cristal::Top<'_>>) {
     ui.vertical(|ui| {
-        if let Some((width, _)) = design { ui.set_width(width); ui.add_space(5.0); }
-        let short = design.is_some_and(|(w, _)| w >= 355.0) && onda::short_window(ui);
+        if let Some(d) = design { ui.set_width(d.width); ui.add_space(5.0); }
+        let short = design.is_some_and(|d| d.width >= 355.0) && onda::short_window(ui);
         if !short {
             ui.label(RichText::new(crate::tr!("nav-top-result")).font(theme::bold(24.0)));
             ui.add_space(8.0);
         }
         // Narrower in a window too narrow for it.
-        let w = design.map_or_else(|| ui.available_width().clamp(260.0, TOP_RESULT_W), |d| d.0);
+        let w = design.map_or_else(|| ui.available_width().clamp(260.0, TOP_RESULT_W), |d| d.width);
         let scale = onda::header_scale(ui.ctx().content_rect().height());
-        let height = if short { 76.0 } else if design.is_some() { egui::lerp(130.0..=250.0, scale) } else { 236.0 };
+        let height = if short { 76.0 } else { design.map_or(236.0, |d| d.height) };
         let (rect, resp) = ui.allocate_exact_size(vec2(w, height), Sense::click());
         let resp = named(resp, &c.title).on_hover_cursor(egui::CursorIcon::PointingHand);
         let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), widgets::pointer_on(&resp), 0.2);
-        let img = if let Some((_, accent)) = design {
+        let img = if let Some(d) = design && let Target::Artist(id) = &c.target && !short {
+            d.draw_artist(ui, rect, id, c, acts);
+            widgets::focus_ring(ui, &resp, rect, onda::RADIUS);
+            rect
+        } else if let Some(cristal::Top { accent, .. }) = design {
             let tint = theme::lerp_color(super::rubioh::BASE, accent, 0.19 + h * 0.06);
             ui.painter().rect_filled(rect, onda::RADIUS, theme::glass(0.055));
             onda::fade(ui, rect, onda::RADIUS, tint);
@@ -2523,9 +2623,9 @@ fn library_tools(ui: &mut Ui, find: &mut ListFind, page: &Page, view: egui::Id, 
     find.filter_cards(ui, page);
 }
 
-fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
+fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64, layout: &mut GridLayout) {
     let onda = app.panels.enabled;
-    let dedicated = matches!(tab, LibTab::Albums | LibTab::Artists | LibTab::Songs | LibTab::Downloads);
+    let dedicated = tab.dedicated();
     let view = ui.make_persistent_id(("library-view",tab));
     let mut as_list = onda && ui.data(|d| d.get_temp::<bool>(view)).unwrap_or_default();
     let in_title = onda && app.library.is_some() && matches!(tab, LibTab::Playlists | LibTab::Podcasts)
@@ -2566,10 +2666,13 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
             let podcasts = app.show_podcasts;
             for t in LibTab::ALL.into_iter().filter(|t| podcasts || *t != LibTab::Podcasts) {
                 if chip(ui, t.label(), tab == t).clicked() {
-                    // Tabs swap in place (no history entry); the current one refreshes.
                     if tab == t {
                         app.refresh();
+                    } else if onda && t.dedicated() {
+                        // Same destination as the sidebar. Keep the parent tab and its filter.
+                        app.actions.push(Action::Go(Page::Library(t)));
                     } else {
+                        app.navigation.restore_y = None;
                         app.page = Page::Library(t);
                         app.page_loaded();
                     }
@@ -2592,7 +2695,7 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
         return;
     }
     // `side`: the pinned and the hidden, on Library › Playlists, where playlists are pinned or hidden.
-    let grid = |ui: &mut Ui, cards: &[Card], order: &[usize], as_list: bool, side: Option<(&[String], &[String])>, acts: &mut Vec<Action>| {
+    let mut grid = |ui: &mut Ui, cards: &[Card], order: &[usize], as_list: bool, side: Option<(&[String], &[String])>, acts: &mut Vec<Action>| {
         let g = arrive::group(ui, "library-grid");
         let tile = if onda { onda::columns(ui.available_width(), 192.0, 8).1 - 0.4 } else { CARD };
         ui.horizontal_wrapped(|ui| {
@@ -2607,7 +2710,8 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                         if k > 0 { ui.end_row(); }
                         onda::card_line(ui, &cards[i], pin, acts);
                     } else {
-                        card(ui, &cards[i], tile, false, pin, acts);
+                        let rect = card_sized(ui, &cards[i], Vec2::splat(tile), false, false, pin, acts);
+                        layout.card(k, &cards[i].target, rect);
                     }
                 });
             }
@@ -2892,7 +2996,6 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                         order.retain(|&i| matches!(&cards[i].target, Target::Artist(id) if artists.contains(id)));
                     }
                 }
-                order.retain(|&i| app.find.card_matches(&cards[i]));
                 if order.is_empty() && !cards.is_empty() { ui.label(tr!("nav-no-library-results")); }
             }
             grid(ui, cards, &order, as_list, side, &mut app.actions);
@@ -5645,6 +5748,8 @@ fn settings_shortcuts(ui: &mut Ui) {
             (tr!("settings-shortcut-video-fill"), &["Z"]),
             (tr!("settings-mini-player-on-off"), &[tr!("settings-ctrl"), "M"]),
             (tr!("settings-back-forward"), &[tr!("settings-alt"), "← / →"]),
+            #[cfg(target_os = "macos")]
+            (tr!("settings-back-forward"), &["⌘", "[ / ]"]),
             (tr!("settings-shortcut-back-forward-mouse"), &[tr!("settings-side-buttons")]),
             (tr!("settings-refresh-the-page"), &[tr!("settings-f5-ctrl-r")]),
             (tr!("settings-zoom-in-out"), &[tr!("settings-ctrl"), "+ / −"]),
@@ -7288,7 +7393,7 @@ mod eq_preset_tests {
 
 #[cfg(test)]
 mod speed_dial_tests {
-    use super::{CARD, CARD_WIDE, Card, Target, Track, same_home_section, speed_dial_columns, speed_dial_rows, speed_dial_two_rows, speed_dial_wide};
+    use super::{CARD, CARD_WIDE, Card, Target, Track, same_home_section, speed_dial_columns, speed_dial_grid, speed_dial_rows, speed_dial_two_rows, speed_dial_wide};
 
     fn item(video: bool) -> Card {
         Card { title: String::new(), subtitle: String::new(), thumbs: Vec::new(), target: Target::Song(Track { video, ..Default::default() }), round: false, links: Vec::new(), album: None }
@@ -7296,6 +7401,26 @@ mod speed_dial_tests {
 
     fn shelf_width(columns: usize) -> f32 {
         columns as f32 * (CARD + 18.0) - 18.0
+    }
+
+    #[test]
+    fn a_short_artist_caption_keeps_the_next_row_aligned() {
+        let ctx = egui::Context::default();
+        let mut cells = [[egui::Rect::NOTHING; 2]; 2];
+        ctx.run_ui(Default::default(), |ui| {
+            ui.horizontal_top(|ui| {
+                speed_dial_grid(ui, 2, 2, |ui, col, row| {
+                    let width = [CARD, CARD_WIDE][col];
+                    let caption = if col == 0 && row == 0 { 34.0 } else { 58.0 };
+                    cells[row][col] = ui.allocate_exact_size(egui::vec2(width, CARD + caption), egui::Sense::hover()).0;
+                });
+            });
+        }).drop_without_applying_deltas();
+        let [[artist, video], [song, next]] = cells;
+        assert_eq!(artist.top(), video.top());
+        assert_eq!(song.top(), video.bottom() + 18.0);
+        assert_eq!(song.top(), next.top());
+        assert_eq!((song.left(), next.left()), (artist.left(), video.left()));
     }
 
     /// Two rows while their columns reach the page's edge, so the shelf pages by as many
@@ -7316,6 +7441,7 @@ mod speed_dial_tests {
         // Every card fits in one row.
         assert_eq!(speed_dial_rows(17, 20), 1);
         assert_eq!(speed_dial_rows(1, 6), 1);
+        assert_eq!(speed_dial_rows(1, 1), 1);
     }
 
     /// Hidden under one name, Listen again stays hidden under the other.

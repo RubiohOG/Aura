@@ -1,18 +1,71 @@
-//! Material and wide layout for the opt-in playback bar.
-use super::{App, shell};
+//! Material and top-edge timeline for the floating playback bar.
+use super::{App, shell, widgets};
 use crate::{art, preset::rubioh::Mode, theme};
-use egui::{Color32, Id, Rect, Ui, pos2};
+use egui::{Color32, Id, Rect, Ui, pos2, vec2};
 use std::sync::Arc;
 
-/// The middle of the bar must leave the title, both time labels and the
-/// complete right-hand button row their space. Narrow bars keep the stock seek line.
-pub(super) fn inline(full: Rect) -> Option<(f32, Rect)> {
-    if full.width() < 1160.0 {
-        return None;
+/// Use the cover accent already crossfading with the artwork. A missing cover
+/// should not leave the previous track's color on the timeline.
+pub(super) fn progress_accent(app: &App) -> Color32 {
+    if !app.art_uncovered && app.cover_colours().is_some() {
+        app.cover_accent()
+    } else {
+        Color32::from_rgb(181, 190, 210)
     }
-    let transport = full.left() + full.width() * 0.30 + 56.0;
-    let seek = Rect::from_min_max(pos2(transport + 178.0, full.top()), pos2(full.right() - 416.0, full.bottom()));
-    Some((transport, seek))
+}
+
+fn progress_colors(accent: Color32, track: Color32, light: bool) -> [Color32; 2] {
+    if light {
+        [0.0, 0.22].map(|t| theme::deepen(theme::lerp_color(accent, Color32::BLACK, t), track, 3.0))
+    } else {
+        [0.30, 0.59].map(|t| theme::lerp_color(accent, Color32::WHITE, t))
+    }
+}
+
+/// Feather the inside edge over one physical pixel. A flat mesh would round
+/// 1.5 pt down to a single row on a 1x display. At 2x all three rows are solid.
+pub(super) fn paint_progress(ui: &Ui, filled: Rect, accent: Color32, track: Color32) {
+    if filled.width() <= 0.0 {
+        return;
+    }
+    let [start, end] = progress_colors(accent, track, theme::light());
+    let half_pixel = 0.5 / ui.ctx().pixels_per_point();
+    let mut mesh = egui::Mesh::default();
+    mesh.reserve_vertices(6);
+    mesh.reserve_triangles(4);
+    for y in [filled.top(), filled.bottom() - half_pixel] {
+        mesh.colored_vertex(pos2(filled.left(), y), start);
+        mesh.colored_vertex(pos2(filled.right(), y), end);
+    }
+    mesh.colored_vertex(filled.left_bottom() + vec2(0.0, half_pixel), Color32::TRANSPARENT);
+    mesh.colored_vertex(filled.right_bottom() + vec2(0.0, half_pixel), Color32::TRANSPARENT);
+    for i in [0, 2] {
+        mesh.add_triangle(i, i + 1, i + 2);
+        mesh.add_triangle(i + 1, i + 2, i + 3);
+    }
+    ui.painter().add(egui::Shape::mesh(mesh));
+}
+
+/// Keep the bubble inside the bar even for an hour-long track at either end.
+fn tip_rect(line: Rect, x: f32, size: egui::Vec2) -> Rect {
+    let room = ((line.width() - size.x) * 0.5).max(0.0);
+    let center = x.clamp(line.center().x - room, line.center().x + room);
+    Rect::from_center_size(pos2(center, line.top() - 10.0 - size.y * 0.5), size)
+}
+
+pub(super) fn time_tip(ui: &Ui, painter: &egui::Painter, line: Rect, x: f32, time: &str, end: &str, accent: Color32) {
+    let first = widgets::time_galley(ui, time, theme::semibold(12.0), Color32::WHITE);
+    let rest = widgets::time_galley(ui, &format!(" / {end}"), theme::regular(12.0), Color32::from_gray(202));
+    let text = vec2(first.size().x + rest.size().x, first.size().y.max(rest.size().y));
+    let bg = widgets::keep_in_window(ui, tip_rect(line, x, text + vec2(22.0, 11.0)));
+    let radius = bg.height() * 0.5;
+    let tint = theme::lerp_color(Color32::from_rgb(27, 25, 35), accent, 0.10);
+    painter.rect_filled(bg.translate(vec2(0.0, 2.0)), radius, theme::shade(0.24));
+    painter.rect_filled(bg, radius, tint);
+    painter.rect_stroke(bg, radius, egui::Stroke::new(1.0, Color32::from_white_alpha(36)), egui::StrokeKind::Inside);
+    let at = bg.center() - text * 0.5;
+    painter.galley(at + vec2(first.size().x, 0.0), rest, Color32::WHITE);
+    painter.galley(at, first, Color32::WHITE);
 }
 
 fn wash(c: Color32) -> Color32 {
@@ -23,7 +76,7 @@ fn wash(c: Color32) -> Color32 {
     Color32::from_rgb(scale(c.r()), scale(c.g()), scale(c.b()))
 }
 
-fn colors(art: Option<&art::Art>) -> [Color32; 2] {
+pub(super) fn colors(art: Option<&art::Art>) -> [Color32; 2] {
     let Some(art) = art else {
         return [Color32::from_rgb(39, 43, 53); 2];
     };
@@ -237,17 +290,25 @@ mod tests {
     }
 
     #[test]
-    fn inline_seek_leaves_room_for_both_sides() {
-        for width in [720.0, 1159.0, 1160.0, 1240.0, 1536.0] {
-            let bounds = Rect::from_min_size(pos2(16.0, 20.0), egui::vec2(width, 88.0));
-            match inline(bounds) {
-                None => assert!(width < 1160.0),
-                Some((mid, line)) => {
-                    assert!(line.width() >= 160.0);
-                    assert!(line.left() > mid + 160.0);
-                    assert!(line.right() + 400.0 < bounds.right());
-                }
+    fn time_tip_follows_the_pointer_and_stays_above_the_track() {
+        for width in [676.0, 1159.0, 1160.0, 1836.0] {
+            let line = Rect::from_min_size(pos2(42.0, 676.0), vec2(width, 1.5));
+            for x in [0.0, line.left(), line.center().x, line.right(), line.right() + 60.0] {
+                let tip = tip_rect(line, x, vec2(124.0, 26.0));
+                assert!(tip.left() >= line.left() && tip.right() <= line.right());
+                assert_eq!(tip.bottom(), line.top() - 10.0);
+                assert_eq!(tip.center().x, x.clamp(line.left() + 62.0, line.right() - 62.0));
             }
+        }
+    }
+
+    #[test]
+    fn progress_uses_the_cover_hue_and_brightens_towards_the_playhead() {
+        let [start, end] = progress_colors(Color32::from_rgb(108, 147, 226), Color32::BLACK, false);
+        assert!(start.b() > start.r() && end.b() > end.r());
+        assert!(end.r() > start.r() && end.g() > start.g());
+        for c in progress_colors(Color32::from_gray(180), Color32::BLACK, false) {
+            assert_eq!(c.r(), c.b());
         }
     }
     #[test]

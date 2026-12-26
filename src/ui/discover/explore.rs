@@ -61,7 +61,7 @@ pub(in crate::ui) fn prepare(app: &mut App, ui: &Ui, now: f64) {
     if app.logged_in
         && !app.offline
         && !app.home_loading
-        && !app.home_mood
+        && app.navigation.home_filter().is_none()
         && !home.chips.iter().any(|c| c.selected)
         && home.loading_more.is_none()
         && picks.needs_more(home.explore_pages)
@@ -69,7 +69,7 @@ pub(in crate::ui) fn prepare(app: &mut App, ui: &Ui, now: f64) {
     {
         home.explore_pages += 1;
         home.loading_more = Some(now);
-        app.backend.request(Req::HomeMore(token, app.home_videos));
+        app.backend.request_load(Req::HomeMore(token, app.home_videos), app.home_load);
     }
 }
 
