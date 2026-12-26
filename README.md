@@ -1,62 +1,73 @@
 <div align="center">
-  <img src="assets/icon/onda.png" width="100" alt="Aura's Onda icon">
-  <h1>Aura <small>by Rubioh</small></h1>
+  <img src="assets/icon/onda.png" width="92" alt="Aura waveform">
+  <h1>Aura <sub>by Rubioh</sub></h1>
   <p>A native YouTube Music player for macOS, built in Rust.</p>
-  <p><a href="https://github.com/RubiohOG/yt-music-by-rubioh/releases/tag/v0.6.0-beta.1">0.6.0 Beta</a> · <a href="#building-from-source">Build on Mac</a> · <a href="PRIVACY.md">Privacy</a> · <a href="LICENSE">GPL-3.0</a></p>
+  <p><strong>0.6.0 Beta 3</strong> &nbsp; · &nbsp; Apple silicon &nbsp; · &nbsp; Source only</p>
+  <p><a href="#building-from-source">Build on Mac</a> &nbsp; · &nbsp; <a href="CHANGELOG.md">What's new</a> &nbsp; · &nbsp; <a href="PRIVACY.md">Privacy</a> &nbsp; · &nbsp; <a href="#feedback">Feedback</a></p>
 </div>
 
-Aura is a macOS fork of [Aeri](https://github.com/grapedjuice/ytm-rs). It uses egui for the interface and rodio for playback. The main window, full-screen player, and floating mini player share a dark interface that picks up colors from the current artwork.
+![Aura Home with a violet glass sidebar, the album grid and the playback queue](docs/readme/aura/home.png)
 
-**0.6.0 Beta is a source release for developers.** This release contains the source code, tests, and packaging tools. There is no signed public installer. The Mac build uses manual updates. Earlier development notes refer to this project as YT Music by Rubioh.
+## Pick up where you left off
 
-## Listening in Aura
+**Home** opens with your YouTube Music shelves. Browse your history and favorite artists in **Discover**, or head to **Explore** for mixes and new recommendations. Open an album, follow an artist, then go back to your place in the results.
 
-- **Discover** brings recent plays and new releases together. Your Artists uses listening history and can fill gaps with artists you follow. Recommended for You mixes familiar artists with new suggestions.
-- **Explore** puts personalized mixes and artist suggestions ahead of charts when YouTube Music provides them.
-- **Switch players** to read synced lyrics, check the queue, or leave the artwork on screen. Under **Settings › Appearance**, try **Adaptive glass**, **Immersive player**, and **Reduce playback animations** independently.
-- **Premium** in the top bar describes the current audio source. Availability depends on your account, the track, and the stream YouTube Music returns.
+The cover sets the color of the glass, sidebar icon and player. A thin seek bar follows the top edge of the player. Hover to preview a position or drag to move through a track.
+
+## Follow the lyrics
+
+Open the full-screen player to see synced lyrics when available. Switch to the queue or leave just the artwork on screen. The controls fade when you stop moving the pointer.
+
+![Full-screen player with album artwork and a highlighted lyric line](docs/readme/aura/lyrics.png)
+
+## Keep the music close
+
+The floating mini player keeps playback controls within reach while you work. Turn on lyrics to follow the current line when the controls fade.
+
+<p align="center">
+  <img src="docs/readme/aura/mini.png" alt="Mini player showing the track and controls" width="291">
+  &nbsp;&nbsp;&nbsp;
+  <img src="docs/readme/aura/mini-lyrics.png" alt="Mini player showing the current lyric line" width="217">
+</p>
+
+Adjust **Adaptive glass**, **Immersive player** and **Reduce playback animations** independently in **Settings → Appearance**. The **Premium** badge reflects the current audio source. Quality depends on your account, the track and the stream YouTube Music provides.
+
+<sub>Captured in Aura using a local demo catalog, original artwork and sample lyrics.</sub>
 
 ## Building from source
 
-On a Mac with a recent stable [Rust toolchain](https://rustup.rs/) and the Xcode Command Line Tools, check out the beta and build with the locked dependencies.
+This beta is available as source code. There is no public signed installer. The macOS build uses manual updates.
+
+On an Apple silicon Mac, install the Xcode Command Line Tools and [stable Rust](https://rustup.rs/). Build with the locked dependencies from the repository root.
 
 ```sh
-git clone --branch v0.6.0-beta.1 --single-branch https://github.com/RubiohOG/yt-music-by-rubioh.git
-cd yt-music-by-rubioh
+git clone https://github.com/RubiohOG/Aura.git
+cd Aura
 cargo build --locked --release
 ```
 
-For a first look, start the executable with a separate test profile. The executable retains the upstream name. This command leaves the profile of an installed copy alone.
+Try Aura with a separate profile before signing in. The executable keeps its original name.
 
 ```sh
-test_profile=$(mktemp -d) && YTM_DATA_DIR="$test_profile" ./target/release/ytm-rs
+YTM_DATA_DIR="$(mktemp -d)" ./target/release/ytm-rs
 ```
 
-For a local app bundle, see the [Mac signing and validation guide](docs/phase-3/validacion-macos.md). Use your own signing identity consistently across builds. The bundle identifier is `com.rubioh.ytmusic`. Replacing a signed installation with a differently signed build can interrupt Keychain access.
+For regular use, see the [Mac packaging and upgrade guide](docs/phase-4/releases.md). Keep your signing identity consistent across upgrades to preserve Keychain access. Read [how Aura stores your session](PRIVACY.md#your-google-session-on-macos) before moving profile files.
 
-## Session storage
+## Feedback
 
-The default profile is `~/Library/Application Support/yt-music-by-rubioh`. Aura stores the encrypted Google session in that profile and a separate key in the macOS login Keychain. Routine cookie updates reuse the key in memory. An older installation may require a one-time authorization to migrate its session. If the Keychain is unavailable at launch, Aura can open with limited access.
+[Report a bug](https://github.com/RubiohOG/Aura/issues/new?template=bug_report.yml) · [Suggest an improvement](https://github.com/RubiohOG/Aura/issues/new?template=feature_request.yml) · [Report a security issue privately](SECURITY.md)
 
-Keep your profile, logs, certificates, and signing configuration out of bug reports. See [Privacy](PRIVACY.md) for the services involved.
+Rubioh maintains Aura as a personal project. Feedback is welcome through Issues. Development stays with the maintainer. Please keep account details, logs and session files out of public reports.
 
 ## Development
 
-Run the following checks on macOS with Python 3 available.
-
-```sh
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
-python3 -B tools/phase3/test_aura_sign.py
-```
-
-- [Release process and recovery](docs/phase-4/releases.md)
-- [Design and player modes](docs/phase-2/README.md)
-- [Playback stability](docs/phase-3/estabilidad.md) and [artwork memory tests](docs/phase-3/portadas-macos.md)
-- [Contribution guidelines](CONTRIBUTING.md)
+- [Build checks and maintenance](CONTRIBUTING.md)
+- [Design, playback tests and release documentation](docs/README.md)
+- [Version history](CHANGELOG.md)
 
 ## Credits and license
 
-Aura is an unofficial client and is independent of Google and YouTube. Changes to their services can affect sign-in, recommendations, and playback. The focus of this beta is macOS on Apple silicon.
+Aura is an independent, unofficial client. It is not affiliated with Google or YouTube. Changes to YouTube Music can affect playback and sign-in.
 
-Aura retains Aeri's [GPL-3.0 license](LICENSE). Thanks to the Aeri contributors and the projects listed in the [original README and acknowledgments](README-Aeri.md#acknowledgements). That document describes upstream Aeri, including its own downloads and benchmarks.
+Aura is a macOS fork of [Aeri](https://github.com/grapedjuice/ytm-rs). Thanks to the original contributors and [projects behind Aeri](README-Aeri.md#acknowledgements). The [GNU General Public License v3.0](LICENSE) applies.
