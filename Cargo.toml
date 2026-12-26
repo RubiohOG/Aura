@@ -1,9 +1,9 @@
 [package]
 name = "ytm-rs"
-version = "0.6.0-beta.2"
+version = "0.6.0-beta.3"
 edition = "2024"
 license = "GPL-3.0-only"
-repository = "https://github.com/RubiohOG/yt-music-by-rubioh"
+repository = "https://github.com/RubiohOG/Aura"
 description = "Aura by Rubioh, a native YouTube Music client for macOS based on Aeri"
 
 [dependencies]
