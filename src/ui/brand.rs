@@ -186,8 +186,8 @@ mod tests {
         let [_, silver, _] = palette(&cover(Color32::GRAY));
         assert!(silver.r().abs_diff(silver.b()) < 20);
         let mut art = cover(Color32::RED);
-        for row in art.rgba.chunks_exact_mut(crate::art::SIZE as usize * 4) {
-            for (i, p) in row.chunks_exact_mut(4).enumerate() {
+        for row in art.rgba.as_chunks_mut::<{ crate::art::SIZE as usize * 4 }>().0 {
+            for (i, p) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let tone = if i < crate::art::SIZE as usize / 2 { Color32::RED } else { Color32::BLUE };
                 p.copy_from_slice(&tone.to_array());
             }

@@ -406,8 +406,7 @@ pub(super) fn lyrics(app: &mut App, ui: &mut Ui) {
         let start = ((viewport.top() - margin) / line_height).max(0.0) as usize;
         let end = (((viewport.bottom() - margin) / line_height).ceil() as usize).min(song.lines.len());
         let at = ui.min_rect().min;
-        for i in start..end {
-            let line = &song.lines[i];
+        for (i, line) in song.lines.iter().enumerate().take(end).skip(start) {
             let selected = Some(i) == current;
             let rect = Rect::from_min_size(at + vec2(0.0, margin + line_height * i as f32), vec2(width, line_height));
             let hit = ui.interact(rect, ui.scope_id().with(i), if synced { Sense::click() } else { Sense::hover() });
