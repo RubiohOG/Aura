@@ -5607,7 +5607,14 @@ fn settings_connections(app: &mut App, ui: &mut Ui) {
 fn settings_updates(app: &mut App, ui: &mut Ui) {
     if crate::preset::rubioh::enabled() {
         settings_section(ui, tr!("settings-updates"), None, None, |ui| {
-            setting_row_wide(ui, tr!("settings-rubioh-manual"), Some(tr!("settings-rubioh-manual-desc")), 0.0, |_| {});
+            let version = crate::update::current_version();
+            let has_notes = super::notes::aura_notes(&version).is_some();
+            setting_row_wide(ui, tr!("settings-rubioh-manual"), Some(tr!("settings-rubioh-manual-desc")), if has_notes { 116.0 } else { 0.0 }, |ui| {
+                if has_notes && widgets::pill(ui, tr!("settings-whats-new"), None, false).clicked() {
+                    app.whats_new = None;
+                    app.notes_dialog = Some(super::notes::NotesDialog { version, ready: false });
+                }
+            });
         });
         return;
     }

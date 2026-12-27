@@ -1,4 +1,4 @@
-//! Release notes: a small renderer for GitHub release bodies (headings, paragraphs,
+//! Release notes: a small renderer for bundled and GitHub release bodies (headings, paragraphs,
 //! bullets, **bold**, `code`, [links](…)), the dialog shown when an update is ready
 //! (or to read a version's notes), and the card shown after updating.
 
@@ -254,8 +254,35 @@ fn hline(ui: &mut Ui) {
     ui.painter().rect_filled(r, 0.0, rule_color());
 }
 
+const AURA_CHANGELOG: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/blob/main/CHANGELOG.md");
+
+// Local beta builds don't have a public release tag. Only use the top entry
+// for this build, never a previous version or an upstream release.
+fn current_entry<'a>(changelog: &'a str, version: &str) -> Option<&'a str> {
+    let (heading, body) = changelog.split("\n## ").nth(1)?.split_once('\n')?;
+    let title = plain(heading.split(" · ").next()?.trim());
+    let expected = version.trim_start_matches('v').replace("-beta.", " Beta ");
+    (title == expected && !body.trim().is_empty()).then(|| body.trim())
+}
+
+pub(super) fn aura_notes(version: &str) -> Option<&'static str> {
+    static ENTRY: std::sync::LazyLock<Option<&str>> = std::sync::LazyLock::new(|| {
+        current_entry(include_str!("../../CHANGELOG.md"), env!("CARGO_PKG_VERSION"))
+    });
+    if version.trim_start_matches('v') == env!("CARGO_PKG_VERSION") { *ENTRY } else { None }
+}
+
+fn markdown(app: &App, version: &str) -> Option<std::borrow::Cow<'static, str>> {
+    if crate::preset::rubioh::enabled() {
+        aura_notes(version).map(Into::into)
+    } else {
+        app.updater.as_ref()?.notes(version).map(Into::into)
+    }
+}
+
 pub fn github_link(ui: &mut Ui) {
-    ui.hyperlink_to(egui::RichText::new(crate::tr!("window-release-notes-github")).font(theme::regular(13.0)).color(link_color()), crate::update::RELEASES);
+    let url = if crate::preset::rubioh::enabled() { AURA_CHANGELOG } else { crate::update::RELEASES };
+    ui.hyperlink_to(egui::RichText::new(crate::tr!("window-release-notes-github")).font(theme::regular(13.0)).color(link_color()), url);
 }
 
 /// What the notes dialog shows: a downloaded update (with Restart), or a version's notes.
@@ -270,7 +297,7 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
         return;
     }
     let Some(d) = app.notes_dialog.clone() else { return };
-    let body = app.updater.as_ref().and_then(|u| u.notes(&d.version));
+    let body = markdown(app, &d.version);
     // For a packaged copy, which can't install it itself: the new package to download,
     // except in a Flatpak, which Flatpak updates.
     let available = app.updater.as_ref().and_then(|u| match u.state() {
@@ -298,7 +325,8 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
                 ui.label(j);
             });
             ui.add_space(8.0);
-            ui.label(egui::RichText::new(format!("Aeri {}", d.version)).font(theme::bold(26.0)).color(theme::text()));
+            let name = if crate::preset::rubioh::enabled() { crate::tr!("rubioh-brand") } else { "Aeri" };
+            ui.label(egui::RichText::new(format!("{name} {}", d.version)).font(theme::bold(26.0)).color(theme::text()));
             ui.add_space(6.0);
             let sub = if available.is_some() {
                 crate::tr!("window-notes-status", version = crate::update::current_version(), step = crate::update::package_step())
@@ -318,6 +346,7 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
             egui::Frame::new().inner_margin(Margin { left: 28, right: 28, top: 18, bottom: 18 }).show(ui, |ui| {
                 match &body {
                     Some(md) => show(ui, &parse(md), 14.0),
+                    None if crate::preset::rubioh::enabled() => {}
                     None => {
                         ui.horizontal(|ui| {
                             widgets::loader(ui);
@@ -366,7 +395,12 @@ pub fn card(app: &mut App, ctx: &egui::Context) {
         return;
     }
     let Some(version) = app.whats_new.clone() else { return };
-    let Some(md) = app.updater.as_ref().and_then(|u| u.notes(&version)) else { return };
+    let Some(md) = markdown(app, &version) else {
+        if crate::preset::rubioh::enabled() {
+            app.whats_new = None;
+        }
+        return;
+    };
     let (items, more) = summary(&parse(&md));
     if items.is_empty() {
         app.whats_new = None;
@@ -437,6 +471,25 @@ mod tests {
     use super::*;
 
     const MD: &str = "## Uploads\n\nPick **files** or drop them.\n\n## Fixes\n\n- Mixes play again. They broke in 0.2.9.\n- Icons are `centred`\n  in their buttons.\n- See [the notes](https://example.com).\n";
+
+    #[test]
+    fn aura_bundles_only_the_current_release() {
+        let body = aura_notes(env!("CARGO_PKG_VERSION")).expect("CHANGELOG.md must start with the packaged version");
+        assert!(!summary(&parse(body)).0.is_empty(), "What's New needs a bullet or heading");
+        assert!(!body.contains("\n## "));
+        assert_eq!(aura_notes("0.0.0-unpublished"), None);
+        assert_eq!(AURA_CHANGELOG, "https://github.com/RubiohOG/Aura/blob/main/CHANGELOG.md");
+    }
+
+    #[test]
+    fn changelog_matches_the_exact_version_and_never_falls_back() {
+        let md = "# Aura\n\n## 0.6.0 Beta 30 · local\n\n- Current\n\n## 0.6.0 Beta 3 · past\n\n- Older";
+        assert_eq!(current_entry(md, "v0.6.0-beta.30"), Some("- Current"));
+        assert_eq!(current_entry(md, "0.6.0-beta.3"), None);
+        assert_eq!(current_entry(md, "0.6.0"), None);
+        assert_eq!(current_entry("# Aura\n## 0.6.0\n   \n## Older\n- Old", "0.6.0"), None);
+        assert_eq!(current_entry("# Aura\n## [0.6.0](https://example.com) · stable\n- New", "0.6.0"), Some("- New"));
+    }
 
     #[test]
     fn parses_release_markdown() {

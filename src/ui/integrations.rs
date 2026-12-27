@@ -387,6 +387,11 @@ impl App {
     /// Automatic update checks: shortly after launch, then every six hours.
     pub(super) fn tick_updates(&mut self, ctx: &egui::Context, now: f64) {
         use crate::update::{State, Updater};
+        // Aura ships its own release notes and uses manual updates. Never start
+        // the upstream client, including its background download counter.
+        if crate::preset::rubioh::enabled() {
+            return;
+        }
         if self.updater.is_none() {
             let c = ctx.clone();
             self.updater = Some(Updater::new(self.backend.data_dir(), self.update_nightly, move || c.request_repaint()));

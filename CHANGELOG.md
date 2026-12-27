@@ -2,9 +2,9 @@
 
 ## 0.6.0 Beta 3 · macOS candidate
 
-- Home opens directly to YouTube Music shelves. Discover is one click away.
-- Back and forward restore more of your browsing context, including search filters, shelf positions and library views.
-- A thin seek bar sits on the top edge of the player. Hover to preview and drag to seek.
+- Home opens with your music. Discover is one click away.
+- Back and Forward remember your place. Return to your search filters, shelf positions and library views.
+- Seek along the top edge of the player. Hover to preview and drag to seek.
 - The sidebar waveform follows Cover Color. Artwork stays aligned as the window changes size, including shelves with artist cards or only a few results.
 - The player reuses existing artwork and glass rendering when the content behind it is unchanged.
 - The public repository provides source code. The personal Apple silicon disk image is for local validation only.

@@ -6,9 +6,13 @@ Aura targets Apple silicon. The public release contains source. The local instal
 
 ### Check the candidate
 
-The Tests workflow runs both required checks on every change to main, including documentation edits. Aura project checks validates links, labels and comparison tools. Aura macOS runs Clippy and the tests on an Intel Mac and checks all Rust targets for Apple silicon. This keeps the default workflow independent of the hosted Apple silicon queue.
+The Tests workflow runs both checks on every change to main, including documentation edits. The `Aura project checks` job validates links, labels and comparison tools. The `Aura macOS` job runs Clippy and the tests on an Intel Mac and checks all Rust targets for Apple silicon. This keeps the default workflow independent of the hosted Apple silicon queue.
 
 Run Clippy, the full test suite and the installed app on Apple silicon before release. For an additional native run in GitHub Actions, choose Tests, select Run workflow and enable the Apple silicon option. A cross-check on Intel cannot exercise native playback or Keychain behavior.
+
+### Prepare release notes
+
+Put the current version first in [CHANGELOG.md](../../CHANGELOG.md). Use a level-two heading such as `## 0.6.0 Beta 3 · macOS candidate` or `## 0.6.0`. Include short bullets for the update card. Aura bundles the current entry and displays it offline. After dismissing the card, open **Settings → About → What's new** to read it again. The GitHub link opens Aura's full changelog.
 
 ### Package an upgrade
 

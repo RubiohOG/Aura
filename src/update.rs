@@ -544,23 +544,21 @@ pub fn newer(a: &str, b: &str) -> bool {
     };
     let parse = |v: &str| {
         let v = v.trim_start_matches('v');
-        match v.split_once(NIGHTLY) {
-            Some((b, build)) => (base(b), Some(nums(build))),
-            None => (base(v), None),
+        // A final release follows all betas of the same version. Keep the
+        // build number out of the base version when comparing patch releases.
+        if let Some((b, build)) = v.split_once(NIGHTLY) {
+            (base(b), 0, nums(build))
+        } else if let Some((b, build)) = v.split_once("-beta.") {
+            (base(b), 1, nums(build))
+        } else {
+            (base(v), 2, Vec::new())
         }
     };
     let cmp = |a: &[u64], b: &[u64]| {
         (0..a.len().max(b.len())).map(|i| a.get(i).copied().unwrap_or(0).cmp(&b.get(i).copied().unwrap_or(0))).find(|o| o.is_ne()).unwrap_or(Ordering::Equal)
     };
     let (a, b) = (parse(a), parse(b));
-    match cmp(&a.0, &b.0) {
-        Ordering::Equal => match (a.1, b.1) {
-            (Some(x), Some(y)) => cmp(&x, &y).is_gt(),
-            (None, Some(_)) => true,
-            _ => false,
-        },
-        o => o.is_gt(),
-    }
+    cmp(&a.0, &b.0).then(a.1.cmp(&b.1)).then_with(|| cmp(&a.2, &b.2)).is_gt()
 }
 
 /// The release to update to from what the feed returned: a single release, or the
@@ -1275,6 +1273,16 @@ name=io.github.grapedjuice.ytm-rs
         assert!(!newer("v0.2.7", "0.2.7"));
         assert!(!newer("v0.2.6", "0.2.7"));
         assert!(!newer("", "0.2.7"));
+    }
+
+    #[test]
+    fn beta_upgrade_order() {
+        assert!(newer("0.6.0-beta.3", "0.6.0-beta.2"));
+        assert!(newer("v0.6.0-beta.10", "0.6.0-beta.9"));
+        assert!(newer("0.6.0", "0.6.0-beta.3"));
+        assert!(newer("0.6.1-beta.1", "0.6.0"));
+        assert!(!newer("0.6.0-beta.3", "0.6.0"));
+        assert!(!newer("0.6.0-beta.3", "v0.6.0-beta.3"));
     }
 
     #[test]
