@@ -4,6 +4,12 @@
 
 Aura targets Apple silicon. The public release contains source. The local installer uses Apple Development signing for a personal Mac. Keep the disk image, signing configuration, test reports and recovery copy outside Git. Updates are manual.
 
+### Check the candidate
+
+The Tests workflow runs both required checks on every change to main, including documentation edits. Aura project checks validates links, labels and comparison tools. Aura macOS runs Clippy and the tests on an Intel Mac and checks all Rust targets for Apple silicon. This keeps the default workflow independent of the hosted Apple silicon queue.
+
+Run Clippy, the full test suite and the installed app on Apple silicon before release. For an additional native run in GitHub Actions, choose Tests, select Run workflow and enable the Apple silicon option. A cross-check on Intel cannot exercise native playback or Keychain behavior.
+
 ### Package an upgrade
 
 Start from a clean checkout with stable Rust, Python 3, Swift and the Mac command line tools. Packaging uses a temporary Python environment. The installed player does not use Python or dmgbuild.
