@@ -5,12 +5,17 @@ on:
   push:
     branches: [main, delivery/aura-060]
   workflow_dispatch:
+    inputs:
+      native_arm64:
+        description: Run the tests on Apple silicon instead of Intel
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: tests-${{ github.ref }}
+  group: tests-${{ github.ref }}-${{ inputs.native_arm64 && 'arm64' || 'intel' }}
   cancel-in-progress: true
 
 jobs:
@@ -31,7 +36,8 @@ jobs:
 
   test:
     name: Aura macOS
-    runs-on: macos-latest
+    # Keep required checks independent of the hosted Apple silicon queue.
+    runs-on: ${{ inputs.native_arm64 && 'macos-15' || 'macos-15-intel' }}
     timeout-minutes: 60
     env:
       CARGO_INCREMENTAL: 0
@@ -43,7 +49,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
       - run: python3 -B tools/phase3/test_aura_sign.py
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+      - name: Check Apple silicon targets from Intel
+        if: runner.arch == 'X64'
+        run: cargo check --locked --all-targets --target aarch64-apple-darwin
